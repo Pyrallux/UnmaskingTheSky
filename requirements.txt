@@ -1,0 +1,8 @@
+numpy>=1.26
+scipy>=1.11
+opencv-python-headless>=4.8
+astropy>=5.3
+scikit-image>=0.22
+requests>=2.31
+matplotlib>=3.8
+pytest>=7.4
