@@ -1,0 +1,36 @@
+{
+  "classifier": {
+    "file": "starlinc_resnet34.pth",
+    "sha256": "b63268392f9fdf20f3182e5c5da62c170a81242ce63b7f1ba72d6906047ab17b",
+    "architecture": "TrailClassifier",
+    "backbone": "resnet34",
+    "num_comparisons": 29,
+    "training": {
+      "batch_size": 8,
+      "learning_rate": 0.0001,
+      "maximum_epochs": 300,
+      "selected_epoch": 23,
+      "best_validation_loss": 0.41971892636755237,
+      "objective": "binary_cross_entropy",
+      "early_stopping_patience": 10
+    }
+  },
+  "segmenter": {
+    "file": "starlinc_unet.pth",
+    "sha256": "074da8a0aa7d5d451a9f99b85c241150121c35be3533e14ba2d20e9ed0e6f839",
+    "architecture": "UNetSmall",
+    "input_channels": 3,
+    "base_channels": 32,
+    "training": {
+      "batch_size": 8,
+      "learning_rate": 0.0001,
+      "maximum_epochs": 400,
+      "selected_epoch": 217,
+      "best_validation_loss": 0.42127826708858296,
+      "validation_ratio": 0.2,
+      "seed": 828062144,
+      "mask_thickness": 3,
+      "objective": "0.5 * binary_cross_entropy + 0.5 * dice_loss"
+    }
+  }
+}
