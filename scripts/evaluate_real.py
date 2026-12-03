@@ -1,293 +1,210 @@
-#!/usr/bin/env python3
-"""Real-trail held-out photometry on a sequence split into repair/reference pools.
-
-The repair pool supplies donors; the reference pool supplies truth.  They are never
-mixed.  For each star crossed by the target's trail we compare the damaged image, a
-mask-only aperture, and the repaired image against the reference-pool magnitude.
-"""
-
-from __future__ import annotations
-
 import argparse
-import csv
-import json
+import glob
 import os
-import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+from unmasking import plots
+from unmasking.align import align_to_target
 from unmasking.config import Config
-from unmasking.fits_io import write_fits
-from unmasking.fuse import reconstruct
-from unmasking.masks import dilate, hough_trail_mask
-from unmasking.metrics import dmag, frame_usable, select_crossed_stars, summarize
-from unmasking.pipeline import load_sequence, reference_fluxes, reference_star_catalog
-from unmasking.stars import aperture_flux, aperture_touches
+from unmasking.fits_io import read_fits, read_mask
+from unmasking.report import (
+    fusion_overlays,
+    read_json,
+    used_donors,
+    write_csv,
+    write_json,
+    write_markdown,
+)
+from unmasking.stars import detect_stars
 
 
-def evenly_spaced(items: list, maximum: int) -> list:
-    if maximum <= 0 or len(items) <= maximum:
-        return items
-    picks = np.linspace(0, len(items) - 1, maximum).round().astype(int)
-    return [items[i] for i in dict.fromkeys(picks.tolist())]
+def _draw_panels(
+    field: str,
+    target: str,
+    original: np.ndarray,
+    mask: np.ndarray,
+    repaired: np.ndarray,
+    confidence: np.ndarray,
+    hole: np.ndarray,
+    diagnostics: dict,
+    panel_dir: str,
+    config: Config,
+) -> None:
+    os.makedirs(panel_dir, exist_ok=True)
+    target_stars = detect_stars(original, config, exclude=hole)
+    donors = used_donors(diagnostics)
+    if donors:
+        donor = max(
+            donors,
+            key=lambda record: (
+                record.get("n_scale_stars", 0),
+                -record.get("align_residual", np.inf),
+            ),
+        )
+        donor_index = int(donor["index"])
+        donor_path = diagnostics["donor_paths"][donor_index]
+        donor_image, _ = read_fits(donor_path)
+        donor_mask_path = diagnostics["donor_mask_paths"][donor_index]
+        donor_mask = (
+            read_mask(donor_mask_path)
+            if donor_mask_path
+            else np.zeros(donor_image.shape, dtype=bool)
+        )
+        donor_stars = detect_stars(donor_image, config, exclude=donor_mask)
+        alignment = align_to_target(
+            target_stars,
+            donor_image,
+            config,
+            donor_mask,
+        )
+        plots.save_feature_panel(
+            original,
+            donor_image,
+            target_stars,
+            donor_stars,
+            os.path.join(panel_dir, "01_features.png"),
+        )
+        plots.save_match_panel(
+            original,
+            donor_image,
+            target_stars,
+            donor_stars,
+            alignment,
+            os.path.join(panel_dir, "02_matches.png"),
+        )
+    overlays = fusion_overlays(diagnostics, original.shape, config)
+    plots.save_fusion_panel(
+        repaired,
+        confidence,
+        overlays,
+        os.path.join(panel_dir, "03_fusion.png"),
+    )
+    plots.save_comparison(
+        original,
+        repaired,
+        None,
+        None,
+        None,
+        os.path.join(panel_dir, "04_comparison.png"),
+        show_metrics=False,
+    )
+    print(f"wrote panels for field {field} target {target}")
+
+
+def _process_entry(
+    field: str,
+    entry: dict,
+    out_dir: str,
+    config: Config,
+) -> dict | None:
+    recon_dir = entry["reconstruction"]
+    diagnostics_path = os.path.join(recon_dir, "diagnostics.json")
+    if not os.path.exists(diagnostics_path):
+        return None
+    diagnostics = read_json(diagnostics_path)
+    target = entry["target"]
+    original, _ = read_fits(target)
+    mask = read_mask(entry["mask"])
+    repaired, _ = read_fits(os.path.join(recon_dir, "repaired.fits"))
+    confidence, _ = read_fits(os.path.join(recon_dir, "confidence.fits"))
+    hole_data, _ = read_fits(os.path.join(recon_dir, "hole.fits"))
+    hole = hole_data > 0.5
+    filled_data, _ = read_fits(os.path.join(recon_dir, "filled.fits"))
+    filled = filled_data > 0.5
+    metrics = {
+        "field": field,
+        "target": target,
+        "mask_pixels": int(mask.sum()),
+        "hole_pixels": int(hole.sum()),
+        "filled_pixels": int(filled.sum()),
+        "filled_fraction": (float(filled[hole].mean()) if hole.any() else 0.0),
+        "accepted_donors": diagnostics.get("accepted_donors", 0),
+        "used_donors": diagnostics.get("used_donors", 0),
+        "total_donors": len(diagnostics.get("donors", [])),
+        "mean_confidence": (
+            float(confidence[hole].mean()) if hole.any() else 0.0
+        ),
+        "original_mean": (float(original[hole].mean()) if hole.any() else 0.0),
+        "original_std": float(original[hole].std()) if hole.any() else 0.0,
+        "reconstructed_mean": (
+            float(repaired[hole].mean()) if hole.any() else 0.0
+        ),
+        "reconstructed_std": (
+            float(repaired[hole].std()) if hole.any() else 0.0
+        ),
+    }
+    write_json(os.path.join(recon_dir, "metrics.json"), metrics)
+    _draw_panels(
+        field,
+        target,
+        original,
+        mask,
+        repaired,
+        confidence,
+        hole,
+        diagnostics,
+        os.path.join(out_dir, f"field_{field}", "panels"),
+        config,
+    )
+    return metrics
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--frames-dir", required=True)
-    parser.add_argument("--masks-dir", required=True)
-    parser.add_argument("--out-dir", default="outputs/real")
-    parser.add_argument("--pattern", default="*.fits")
-    parser.add_argument(
-        "--repair-end", type=int, default=70, help="repair pool is [0, repair-end)"
-    )
-    parser.add_argument("--max-targets", type=int, default=5)
-    parser.add_argument(
-        "--max-donors", type=int, default=30, help="0 uses the whole repair pool"
-    )
-    parser.add_argument("--max-reference", type=int, default=30)
-    parser.add_argument("--min-trail-pixels", type=int, default=200)
-    parser.add_argument("--min-snr", type=float, default=20.0)
-    parser.add_argument(
-        "--max-residual-fraction",
-        type=float,
-        default=0.02,
-        help="usable-frame cut: fraction of hole pixels still detected as a trail",
-    )
-    parser.add_argument("--min-donors", type=int, default=3)
-    parser.add_argument("--clip-sigma", type=float, default=3.0)
-    parser.add_argument("--target-dilate", type=int, default=2)
-    parser.add_argument("--donor-dilate", type=int, default=2)
-    parser.add_argument("--target", default=None, help="optional explicit target FITS")
-    parser.add_argument("--save-repaired", action="store_true")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", default=None)
+    parser.add_argument("--root", default="outputs/final/real")
+    parser.add_argument("--out-dir", required=True)
     args = parser.parse_args()
 
-    cfg = Config().with_updates(
-        min_donors=args.min_donors,
-        clip_sigma=args.clip_sigma,
-        target_dilate=args.target_dilate,
-        donor_dilate=args.donor_dilate,
-    )
-    paths, images, masks = load_sequence(
-        args.frames_dir, args.masks_dir, args.pattern, require_masks=True
-    )
-    n = len(images)
-    repair_end = min(max(args.repair_end, 1), n - 1)
-    repair_indices = list(range(repair_end))
-    reference_indices = list(range(repair_end, n))
-    if len(reference_indices) < 2:
-        raise SystemExit("reference pool is too small; adjust --repair-end")
-
-    if args.target:
-        target_index = next(
-            (
-                i
-                for i, path in enumerate(paths)
-                if os.path.abspath(path) == os.path.abspath(args.target)
-            ),
-            None,
-        )
-        if target_index is None:
-            raise SystemExit(f"target not found in frames-dir: {args.target}")
-        target_indices = [target_index]
+    if args.manifest:
+        manifest = read_json(args.manifest)
     else:
-        with_trails = [
-            i for i in repair_indices if int(masks[i].sum()) >= args.min_trail_pixels
-        ]
-        target_indices = evenly_spaced(with_trails, args.max_targets)
-    if not target_indices:
-        raise SystemExit(
-            "no repair-pool frame has a trail mask above --min-trail-pixels"
+        manifest = {"fields": {}}
+        pattern = os.path.join(
+            args.root,
+            "field_*",
+            "reconstruct",
+            "diagnostics.json",
         )
-
-    os.makedirs(args.out_dir, exist_ok=True)
-    all_rows = []
-    frame_summaries = []
-
-    for target_index in target_indices:
-        target = images[target_index]
-        target_mask = masks[target_index]
-        hole = dilate(target_mask, cfg.target_dilate)
-        donor_indices = [i for i in repair_indices if i != target_index]
-        donor_indices = evenly_spaced(donor_indices, args.max_donors)
-        ref_indices = evenly_spaced(reference_indices, args.max_reference)
-
-        # The trail hides the stars we need to measure, so build the catalog in the
-        # cleanest reference frame and transform its positions into target space.
-        catalog_index = min(reference_indices, key=lambda i: int(masks[i].sum()))
-        target_stars = reference_star_catalog(
-            target, target_mask, images[catalog_index], masks[catalog_index], cfg
-        )
-        if target_stars is None or len(target_stars) == 0:
-            print(f"frame {target_index}: no reference star catalog, skipping")
-            continue
-
-        print(
-            f"frame {target_index}: {len(donor_indices)} donors, {len(ref_indices)} reference frames"
-        )
-        result = reconstruct(
-            target,
-            target_mask,
-            [images[i] for i in donor_indices],
-            [masks[i] for i in donor_indices],
-            cfg,
-            target_stars=target_stars,
-        )
-        ref_flux, ref_error, ref_count = reference_fluxes(
-            target,
-            target_mask,
-            target_stars,
-            [images[i] for i in ref_indices],
-            [masks[i] for i in ref_indices],
-            cfg,
-        )
-        ref_snr = ref_flux / np.maximum(ref_error, 1e-9)
-
-        stars = select_crossed_stars(target_stars, target_mask, cfg)
-        rows = []
-        for star_index in stars:
-            x, y = target_stars.xy[star_index]
-            truth = ref_flux[star_index]
-            if (
-                not np.isfinite(truth)
-                or truth <= 0
-                or ref_snr[star_index] < args.min_snr
-            ):
-                continue
-            if target[round(y), round(x)] >= cfg.saturation:
-                continue
-            damaged_flux = aperture_flux(target, x, y, cfg).flux
-            mask_only_flux = aperture_flux(
-                target, x, y, cfg, exclude=target_mask, area_correct=True
-            ).flux
-            repaired_flux = aperture_flux(result.image, x, y, cfg).flux
-            usable_map = (~result.hole) | result.filled
-            repaired_usable = not aperture_touches(
-                ~usable_map, x, y, cfg.aperture_radius
-            )
-            row = {
-                "frame": target_index,
-                "x": float(x),
-                "y": float(y),
-                "reference_flux": float(truth),
-                "reference_snr": float(ref_snr[star_index]),
-                "reference_frames": int(ref_count[star_index]),
-                "damaged_dmag": dmag(damaged_flux, truth),
-                "mask_only_dmag": dmag(mask_only_flux, truth),
-                "repaired_dmag": dmag(repaired_flux, truth)
-                if repaired_usable
-                else float("nan"),
-                "damaged_flux": float(damaged_flux),
-                "mask_only_flux": float(mask_only_flux),
-                "repaired_flux": float(repaired_flux),
-                "repaired_usable": bool(repaired_usable),
-                "in_hole": bool(hole[round(y), round(x)]),
+        for path in sorted(glob.glob(pattern)):
+            diagnostics = read_json(path)
+            field = os.path.basename(os.path.dirname(os.path.dirname(path)))
+            field = field.removeprefix("field_")
+            manifest["fields"][field] = {
+                "target": diagnostics["target"],
+                "mask": diagnostics["target_mask"],
+                "reconstruction": os.path.dirname(path),
             }
-            rows.append(row)
-            all_rows.append(row)
-
-        if not rows:
-            print(
-                f"frame {target_index}: no crossed stars with SNR >= {args.min_snr}, skipping"
-            )
-            continue
-
-        summary = {
-            label: summarize([row[f"{label}_dmag"] for row in rows])
-            for label in ("damaged", "mask_only", "repaired")
-        }
-        dmag_ok, worst = frame_usable(rows, "repaired")
-        residual_mask = hough_trail_mask(result.image, cfg)
-        residual_fraction = (
-            float(residual_mask[result.hole].mean()) if result.hole.any() else 0.0
-        )
-        residual_ok = residual_fraction <= args.max_residual_fraction
-        usable = bool(dmag_ok and residual_ok)
-        frame_summary = {
-            "frame": target_index,
-            "target": paths[target_index],
-            "n_stars": len(rows),
-            "accepted_donors": sum(1 for donor in result.donors if donor.accepted),
-            "total_donors": len(result.donors),
-            "coverage": result.coverage,
-            "hole_pixels": int(result.hole.sum()),
-            "filled_pixels": int(result.filled.sum()),
-            "dmag": summary,
-            "usable": usable,
-            "dmag_ok": dmag_ok,
-            "residual_fraction": residual_fraction,
-            "residual_ok": residual_ok,
-            "worst_repaired_dmag": worst,
-            "reference_scatter_median": float(
-                np.nanmedian(ref_error / np.maximum(ref_flux, 1e-9))
-            ),
-        }
-        frame_summaries.append(frame_summary)
-        print(
-            f"  repaired median {summary['repaired']['median']:.4f} mag, "
-            f"p95 |dmag| {summary['repaired']['p95_abs']:.4f}, "
-            f"mask-only median {summary['mask_only']['median']:.4f}, "
-            f"usable={usable}"
-        )
-
-        if args.save_repaired:
-            write_fits(
-                os.path.join(args.out_dir, f"repaired_frame_{target_index:04d}.fits"),
-                result.image,
-            )
-            write_fits(
-                os.path.join(args.out_dir, f"confidence_frame_{target_index:04d}.fits"),
-                result.confidence,
-            )
-            write_fits(
-                os.path.join(args.out_dir, f"sigma_frame_{target_index:04d}.fits"),
-                result.sigma,
-            )
-
-    if not frame_summaries:
-        raise SystemExit("no frames produced crossed-star measurements")
-
-    aggregate = {
-        "n_frames": len(frame_summaries),
-        "n_stars": len(all_rows),
-        "pool_split": {
-            "repair_end": repair_end,
-            "repair_frames": repair_end,
-            "reference_frames": n - repair_end,
-        },
-        "damaged": summarize([row["damaged_dmag"] for row in all_rows]),
-        "mask_only": summarize([row["mask_only_dmag"] for row in all_rows]),
-        "repaired": summarize([row["repaired_dmag"] for row in all_rows]),
-        "usable_frame_yield": float(
-            np.mean([frame["usable"] for frame in frame_summaries])
-        ),
-        "reference_scatter_median": float(
-            np.nanmedian(
-                [frame["reference_scatter_median"] for frame in frame_summaries]
-            )
-        ),
-        "frames": frame_summaries,
-    }
-    with open(
-        os.path.join(args.out_dir, "summary.json"), "w", encoding="utf-8"
-    ) as handle:
-        json.dump(aggregate, handle, indent=2, default=float)
-    if all_rows:
-        with open(
-            os.path.join(args.out_dir, "stars.csv"), "w", newline="", encoding="utf-8"
-        ) as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(all_rows[0]))
-            writer.writeheader()
-            writer.writerows(all_rows)
-    print(
-        json.dumps(
-            {k: v for k, v in aggregate.items() if k != "frames"},
-            indent=2,
-            default=float,
-        )
-    )
+    config = Config()
+    os.makedirs(args.out_dir, exist_ok=True)
+    fields = [
+        "field",
+        "target",
+        "mask_pixels",
+        "hole_pixels",
+        "filled_pixels",
+        "filled_fraction",
+        "accepted_donors",
+        "used_donors",
+        "total_donors",
+        "mean_confidence",
+        "original_mean",
+        "original_std",
+        "reconstructed_mean",
+        "reconstructed_std",
+    ]
+    rows = []
+    for field in sorted(manifest["fields"], key=int):
+        entry = manifest["fields"][field]
+        metrics = _process_entry(field, entry, args.out_dir, config)
+        if metrics is not None:
+            rows.append(metrics)
+    if not rows:
+        raise SystemExit("no real reconstructions found")
+    write_csv(os.path.join(args.out_dir, "metrics.csv"), rows, fields)
+    write_markdown(os.path.join(args.out_dir, "metrics.md"), rows, fields)
+    write_json(os.path.join(args.out_dir, "summary.json"), {"fields": rows})
     print(f"wrote {args.out_dir}")
 
 

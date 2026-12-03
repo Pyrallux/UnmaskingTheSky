@@ -1,35 +1,48 @@
+import argparse
 import glob
+import os
+
 import numpy as np
 from astropy.io import fits
 
-def normalize():
-    frames = glob.glob("data/ztf_20190529/frames/*.fits")
-    
-    max_h, max_w = 0, 0
-    for f in frames:
-        with fits.open(f, memmap=False) as hdul:
-            h, w = hdul[0].data.shape
-            max_h, max_w = max(max_h, h), max(max_w, w)
-            
-    print(f"Padding and casting all frames to {max_h}x{max_w} float32...")
-    
-    for f in frames:
-        with fits.open(f, memmap=False) as hdul:
-            data = hdul[0].data.astype(np.float32)
+
+def normalize(frames_dir: str, pattern: str = "*.fits") -> None:
+    frames = sorted(glob.glob(os.path.join(frames_dir, pattern)))
+    if not frames:
+        raise SystemExit(f"no frames matching {pattern!r} in {frames_dir}")
+    max_height = 0
+    max_width = 0
+    for path in frames:
+        with fits.open(path, memmap=False) as hdul:
+            height, width = hdul[0].data.shape
+        max_height = max(max_height, height)
+        max_width = max(max_width, width)
+
+    print(f"Padding all frames to {max_height}x{max_width} float32")
+    for path in frames:
+        with fits.open(path, memmap=False) as hdul:
+            data = np.asarray(hdul[0].data, dtype=np.float32)
             header = hdul[0].header.copy()
-            
-        h, w = data.shape
-        if h < max_h or w < max_w:
+        height, width = data.shape
+        if height < max_height or width < max_width:
+            finite = data[np.isfinite(data)]
+            sky = float(np.median(finite)) if finite.size else 0.0
             data = np.pad(
-                data, 
-                ((0, max_h - h), (0, max_w - w)), 
-                mode='constant', 
-                constant_values=np.float32(0)
+                data,
+                ((0, max_height - height), (0, max_width - width)),
+                mode="constant",
+                constant_values=np.float32(sky),
             )
-            
-        fits.writeto(f, data, header, overwrite=True)
-                
-    print("Done! You can now run make_masks.py")
+            fits.writeto(path, data, header, overwrite=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--frames-dir", default="data/ztf_20190529/frames")
+    parser.add_argument("--pattern", default="*.fits")
+    args = parser.parse_args()
+    normalize(args.frames_dir, args.pattern)
+
 
 if __name__ == "__main__":
-    normalize()
+    main()

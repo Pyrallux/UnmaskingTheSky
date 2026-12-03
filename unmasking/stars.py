@@ -1,9 +1,3 @@
-"""Star detection, centroiding, and aperture photometry.
-
-Stars are point sources, so the feature is a local maximum plus a flux-weighted
-centroid.  Aperture fluxes are measured in raw ADU; nothing here stretches the image.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,171 +23,222 @@ class Stars:
     def xy(self) -> np.ndarray:
         return np.column_stack([self.x, self.y]).astype(np.float64)
 
-    def head(self, n: int) -> Stars:
-        return Stars(self.x[:n], self.y[:n], self.peak[:n], self.flux[:n])
+    def head(self, n: int) -> "Stars":
+        return Stars(
+            self.x[:n],
+            self.y[:n],
+            self.peak[:n],
+            self.flux[:n],
+        )
 
 
 @dataclass
 class Flux:
     flux: float
     error: float
-    n_pixels: int
-    area_corrected: float
+
+
+def _empty_stars() -> Stars:
+    empty = np.array([], dtype=np.float64)
+    return Stars(empty, empty, empty, empty)
 
 
 def sigma_clipped(
-    values: np.ndarray, sigma: float = 3.0, iterations: int = 3
+    values: np.ndarray,
+    sigma: float = 3.0,
+    iterations: int = 3,
 ) -> np.ndarray:
     values = np.asarray(values, dtype=np.float64)
     values = values[np.isfinite(values)]
     if values.size == 0:
         return values
     for _ in range(iterations):
-        med = np.median(values)
-        mad = 1.4826 * np.median(np.abs(values - med))
+        median = np.median(values)
+        mad = 1.4826 * np.median(np.abs(values - median))
         if not np.isfinite(mad) or mad <= 0:
             break
-        keep = np.abs(values - med) <= sigma * mad
+        keep = np.abs(values - median) <= sigma * mad
         if keep.all() or keep.sum() < 3:
             break
         values = values[keep]
     return values
 
 
-def detect_stars(
+def _detect_peaks(
+    smooth: np.ndarray,
+    sky: float,
+    noise: float,
     image: np.ndarray,
-    cfg: Config,
-    max_stars: int | None = None,
-    exclude: np.ndarray | None = None,
-) -> Stars:
-    """Detect local maxima above a robust background threshold.
-
-    ``exclude`` marks pixels that must not become features (a trail or a saturated
-    region).  They are replaced by the local background before smoothing.
-    """
-    max_stars = cfg.star_max if max_stars is None else max_stars
-    good = image if exclude is None else image[~exclude]
-    bg, sigma = background(good)
-    filled = np.nan_to_num(image, nan=bg, posinf=bg, neginf=bg)
-    if exclude is not None and np.any(exclude):
-        filled = filled.copy()
-        filled[exclude] = bg
-    if not np.isfinite(sigma) or sigma <= 0:
-        sigma = 1.0
-    smooth = gaussian_filter(filled, cfg.star_smooth_sigma)
+    filled: np.ndarray,
+    config: Config,
+    max_stars: int,
+) -> tuple[np.ndarray, np.ndarray]:
     peaks = (smooth == maximum_filter(smooth, size=5)) & (
-        smooth > bg + cfg.star_threshold_sigma * sigma
+        smooth > sky + config.star_threshold_sigma * noise
     )
-
-    ys, xs = np.nonzero(peaks)
-    if ys.size == 0:
-        empty = np.array([], dtype=np.float64)
-        return Stars(empty, empty, empty, empty)
-
-    margin = cfg.star_edge_margin
+    rows, cols = np.nonzero(peaks)
+    if rows.size == 0:
+        return rows, cols
+    margin = config.star_edge_margin
     keep = (
-        (xs >= margin)
-        & (xs < image.shape[1] - margin)
-        & (ys >= margin)
-        & (ys < image.shape[0] - margin)
-        & (filled[ys, xs] < cfg.saturation)
+        (cols >= margin)
+        & (cols < image.shape[1] - margin)
+        & (rows >= margin)
+        & (rows < image.shape[0] - margin)
+        & (filled[rows, cols] < config.saturation)
     )
-    ys, xs = ys[keep], xs[keep]
-    if ys.size == 0:
-        empty = np.array([], dtype=np.float64)
-        return Stars(empty, empty, empty, empty)
+    rows, cols = rows[keep], cols[keep]
+    if rows.size == 0:
+        return rows, cols
+    order = np.argsort(smooth[rows, cols])[::-1][:max_stars]
+    return rows[order], cols[order]
 
-    order = np.argsort(smooth[ys, xs])[::-1][:max_stars]
-    ys, xs = ys[order], xs[order]
 
-    # Flux-weighted centroid in a small box, with the local median as sky.
+def _centroid_peaks(
+    filled: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     half = 3
-    cx = np.empty(len(xs), dtype=np.float64)
-    cy = np.empty(len(xs), dtype=np.float64)
-    flux = np.empty(len(xs), dtype=np.float64)
-    for i, (y, x) in enumerate(zip(ys, xs)):
-        y0, y1 = max(0, y - half), min(image.shape[0], y + half + 1)
-        x0, x1 = max(0, x - half), min(image.shape[1], x + half + 1)
-        patch = filled[y0:y1, x0:x1]
+    centroid_x = np.empty(len(cols), dtype=np.float64)
+    centroid_y = np.empty(len(rows), dtype=np.float64)
+    flux = np.empty(len(rows), dtype=np.float64)
+    for index, (row, col) in enumerate(zip(rows, cols, strict=True)):
+        row_start = max(0, row - half)
+        row_end = min(filled.shape[0], row + half + 1)
+        col_start = max(0, col - half)
+        col_end = min(filled.shape[1], col + half + 1)
+        patch = filled[row_start:row_end, col_start:col_end]
         local_sky = np.median(patch)
         weights = np.clip(patch - local_sky, 0.0, None)
         total = weights.sum()
         if total <= 0:
-            cx[i], cy[i], flux[i] = x, y, 0.0
+            centroid_x[index] = col
+            centroid_y[index] = row
+            flux[index] = 0.0
             continue
-        gy, gx = np.mgrid[y0:y1, x0:x1]
-        cx[i] = float((weights * gx).sum() / total)
-        cy[i] = float((weights * gy).sum() / total)
-        flux[i] = float(total)
+        grid_y, grid_x = np.mgrid[row_start:row_end, col_start:col_end]
+        centroid_x[index] = float((weights * grid_x).sum() / total)
+        centroid_y[index] = float((weights * grid_y).sum() / total)
+        flux[index] = float(total)
+    return centroid_x, centroid_y, flux
 
-    return Stars(cx, cy, smooth[ys, xs].astype(np.float64), flux)
+
+def detect_stars(
+    image: np.ndarray,
+    config: Config,
+    max_stars: int | None = None,
+    exclude: np.ndarray | None = None,
+) -> Stars:
+    max_stars = config.star_max if max_stars is None else max_stars
+    good = image if exclude is None else image[~exclude]
+    sky, noise = background(good)
+    filled = np.nan_to_num(image, nan=sky, posinf=sky, neginf=sky)
+    if exclude is not None and np.any(exclude):
+        filled = filled.copy()
+        filled[exclude] = sky
+    if not np.isfinite(noise) or noise <= 0:
+        noise = 1.0
+    smooth = gaussian_filter(filled, config.star_smooth_sigma)
+    rows, cols = _detect_peaks(
+        smooth,
+        sky,
+        noise,
+        image,
+        filled,
+        config,
+        max_stars,
+    )
+    if rows.size == 0:
+        return _empty_stars()
+    centroid_x, centroid_y, flux = _centroid_peaks(filled, rows, cols)
+    return Stars(
+        centroid_x,
+        centroid_y,
+        smooth[rows, cols].astype(np.float64),
+        flux,
+    )
+
+
+def _aperture_slices(
+    image: np.ndarray,
+    x: float,
+    y: float,
+    radius: float,
+) -> tuple[int, int, int, int] | None:
+    x_start = int(np.floor(x - radius - 2))
+    x_end = int(np.ceil(x + radius + 3))
+    y_start = int(np.floor(y - radius - 2))
+    y_end = int(np.ceil(y + radius + 3))
+    if (
+        x_start < 0
+        or y_start < 0
+        or x_end > image.shape[1]
+        or y_end > image.shape[0]
+    ):
+        return None
+    return x_start, x_end, y_start, y_end
+
+
+def _sky_statistics(
+    patch: np.ndarray,
+    radius: np.ndarray,
+    finite: np.ndarray,
+    config: Config,
+) -> tuple[float, float] | None:
+    annulus = (
+        (radius >= config.annulus_inner)
+        & (radius <= config.annulus_outer)
+        & finite
+    )
+    if annulus.sum() < 10:
+        return None
+    values = sigma_clipped(patch[annulus])
+    if values.size < 10:
+        return None
+    sky = float(np.median(values))
+    noise = float(1.4826 * np.median(np.abs(values - sky)))
+    if not np.isfinite(noise) or noise <= 0:
+        noise = float(np.std(values)) or 1.0
+    return sky, noise
 
 
 def aperture_flux(
     image: np.ndarray,
     x: float,
     y: float,
-    cfg: Config,
-    exclude: np.ndarray | None = None,
-    area_correct: bool = False,
+    config: Config,
 ) -> Flux:
-    """Local-sky-subtracted aperture flux.
-
-    ``exclude`` is a boolean image of unusable pixels (trail or saturation).  With
-    ``area_correct`` the sum over surviving pixels is scaled by the full aperture area,
-    which is the fairest mask-only baseline but still cannot invent a missing core.
-    """
-    r_out = cfg.annulus_outer
-    x0 = int(np.floor(x - r_out - 2))
-    x1 = int(np.ceil(x + r_out + 3))
-    y0 = int(np.floor(y - r_out - 2))
-    y1 = int(np.ceil(y + r_out + 3))
-    if x0 < 0 or y0 < 0 or x1 > image.shape[1] or y1 > image.shape[0]:
-        return Flux(np.nan, np.nan, 0, np.nan)
-
-    patch = image[y0:y1, x0:x1]
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    radius = np.hypot(xx - x, yy - y)
+    slices = _aperture_slices(image, x, y, config.annulus_outer)
+    if slices is None:
+        return Flux(np.nan, np.nan)
+    x_start, x_end, y_start, y_end = slices
+    patch = image[y_start:y_end, x_start:x_end]
+    grid_y, grid_x = np.mgrid[y_start:y_end, x_start:x_end]
+    radius = np.hypot(grid_x - x, grid_y - y)
     finite = np.isfinite(patch)
-
-    annulus = (radius >= cfg.annulus_inner) & (radius <= cfg.annulus_outer) & finite
-    if annulus.sum() < 10:
-        return Flux(np.nan, np.nan, 0, np.nan)
-    sky_values = sigma_clipped(patch[annulus])
-    if sky_values.size < 10:
-        return Flux(np.nan, np.nan, 0, np.nan)
-    sky = float(np.median(sky_values))
-    sky_sigma = float(1.4826 * np.median(np.abs(sky_values - sky)))
-    if not np.isfinite(sky_sigma) or sky_sigma <= 0:
-        sky_sigma = float(np.std(sky_values)) or 1.0
-
-    aperture = radius <= cfg.aperture_radius
-    good = aperture & finite
-    if exclude is not None:
-        good &= ~exclude[y0:y1, x0:x1]
-    n_good = int(good.sum())
-    n_total = int(aperture.sum())
+    sky_statistics = _sky_statistics(patch, radius, finite, config)
+    if sky_statistics is None:
+        return Flux(np.nan, np.nan)
+    sky, noise = sky_statistics
+    aperture = (radius <= config.aperture_radius) & finite
+    n_good = int(aperture.sum())
     if n_good == 0:
-        return Flux(np.nan, np.nan, 0, np.nan)
-
-    flux = float(np.sum(patch[good] - sky))
-    error = float(sky_sigma * np.sqrt(n_good))
-    corrected = flux * (n_total / n_good) if area_correct else flux
-    return Flux(flux, error, n_good, float(corrected))
+        return Flux(np.nan, np.nan)
+    flux = float(np.sum(patch[aperture] - sky))
+    error = float(noise * np.sqrt(n_good))
+    return Flux(flux, error)
 
 
-def measure_fluxes(image: np.ndarray, stars: Stars, cfg: Config) -> np.ndarray:
-    return np.array([aperture_flux(image, x, y, cfg).flux for x, y in stars.xy])
-
-
-def aperture_touches(mask: np.ndarray, x: float, y: float, radius: float) -> bool:
-    """True when the disk around (x, y) includes any masked pixel."""
-    x0 = max(0, int(np.floor(x - radius)))
-    x1 = min(mask.shape[1], int(np.ceil(x + radius + 1)))
-    y0 = max(0, int(np.floor(y - radius)))
-    y1 = min(mask.shape[0], int(np.ceil(y + radius + 1)))
-    if x0 >= x1 or y0 >= y1:
+def aperture_touches(
+    mask: np.ndarray, x: float, y: float, radius: float
+) -> bool:
+    x_start = max(0, int(np.floor(x - radius)))
+    x_end = min(mask.shape[1], int(np.ceil(x + radius + 1)))
+    y_start = max(0, int(np.floor(y - radius)))
+    y_end = min(mask.shape[0], int(np.ceil(y + radius + 1)))
+    if x_start >= x_end or y_start >= y_end:
         return True
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    disk = np.hypot(xx - x, yy - y) <= radius
-    return bool(np.any(mask[y0:y1, x0:x1] & disk))
+    grid_y, grid_x = np.mgrid[y_start:y_end, x_start:x_end]
+    disk = np.hypot(grid_x - x, grid_y - y) <= radius
+    return bool(np.any(mask[y_start:y_end, x_start:x_end] & disk))

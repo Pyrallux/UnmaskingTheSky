@@ -1,246 +1,237 @@
-#!/usr/bin/env python3
-"""Inject known trails into a clean sequence and measure reconstruction quality.
-
-This is the exact tier of the proposal: the clean original is known, so pixel error,
-flux recovery, and recovered star magnitudes are all measurable.
-"""
-
-from __future__ import annotations
-
 import argparse
-import json
 import os
-import sys
+import random
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+from unmasking import plots
+from unmasking.align import align_to_target
 from unmasking.config import Config
-from unmasking.fuse import reconstruct
+from unmasking.fits_io import read_fits, read_mask
 from unmasking.metrics import (
     confidence_coverage,
-    crossed_star_metrics,
-    flux_recovery,
-    psnr_in_mask,
-    ssim_in_mask,
+    intensity_stats,
+    star_delta_magnitudes,
 )
-from unmasking.pipeline import load_sequence
+from unmasking.report import (
+    fusion_overlays,
+    read_json,
+    summarize_rows,
+    used_donors,
+    write_csv,
+    write_json,
+    write_markdown,
+)
 from unmasking.stars import detect_stars
-from unmasking.synthetic import inject_trail, line_through_point
 
 
-def save_diagnostic(
-    path: str,
-    clean: np.ndarray,
-    damaged: np.ndarray,
-    mask_only: np.ndarray,
-    repaired: np.ndarray,
-    confidence: np.ndarray,
-    hole: np.ndarray,
+def _draw_panels(
+    frame: dict,
+    diagnostics: dict,
+    recon_dir: str,
+    panel_dir: str,
+    config: Config,
 ) -> None:
-    import matplotlib
+    stem = frame["stem"]
+    clean, _ = read_fits(frame["clean"])
+    damaged, _ = read_fits(frame["damaged"])
+    repaired, _ = read_fits(os.path.join(recon_dir, "repaired.fits"))
+    confidence, _ = read_fits(os.path.join(recon_dir, "confidence.fits"))
+    hole_data, _ = read_fits(os.path.join(recon_dir, "hole.fits"))
+    hole = hole_data > 0.5
+    os.makedirs(panel_dir, exist_ok=True)
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    lo, hi = np.percentile(clean, [1, 99.5])
-    residual = np.where(hole, repaired - clean, np.nan)
-    limit = (
-        np.nanpercentile(np.abs(residual), 99) if np.isfinite(residual).any() else 1.0
+    target_stars = detect_stars(damaged, config, exclude=hole)
+    donors = used_donors(diagnostics)
+    if donors:
+        donor = max(
+            donors,
+            key=lambda record: (
+                record.get("n_scale_stars", 0),
+                -record.get("align_residual", np.inf),
+            ),
+        )
+        donor_index = int(donor["index"])
+        donor_path = diagnostics["donor_paths"][donor_index]
+        donor_image, _ = read_fits(donor_path)
+        donor_mask_path = diagnostics["donor_mask_paths"][donor_index]
+        donor_mask = (
+            read_mask(donor_mask_path)
+            if donor_mask_path
+            else np.zeros(donor_image.shape, dtype=bool)
+        )
+        donor_stars = detect_stars(donor_image, config, exclude=donor_mask)
+        alignment = align_to_target(
+            target_stars,
+            donor_image,
+            config,
+            donor_mask,
+        )
+        plots.save_feature_panel(
+            damaged,
+            donor_image,
+            target_stars,
+            donor_stars,
+            os.path.join(panel_dir, "01_features.png"),
+        )
+        plots.save_match_panel(
+            damaged,
+            donor_image,
+            target_stars,
+            donor_stars,
+            alignment,
+            os.path.join(panel_dir, "02_matches.png"),
+        )
+    overlays = fusion_overlays(diagnostics, damaged.shape, config)
+    plots.save_fusion_panel(
+        repaired,
+        confidence,
+        overlays,
+        os.path.join(panel_dir, "03_fusion.png"),
     )
-    fig, axes = plt.subplots(2, 3, figsize=(15, 9), dpi=130)
-    panels = [
-        (clean, "clean (truth)", "gray", lo, hi),
-        (damaged, "damaged", "gray", lo, hi),
-        (mask_only, "mask-only baseline", "gray", lo, hi),
-        (repaired, "repaired", "gray", lo, hi),
-        (residual, "repaired - clean (hole)", "coolwarm", -limit, limit),
-        (confidence, "confidence", "viridis", 0, 1),
-    ]
-    for axis, (image, title, cmap, vmin, vmax) in zip(axes.ravel(), panels):
-        im = axis.imshow(image, cmap=cmap, vmin=vmin, vmax=vmax)
-        axis.set_title(title)
-        axis.axis("off")
-        fig.colorbar(im, ax=axis, fraction=0.046)
-    fig.tight_layout()
-    fig.savefig(path)
-    plt.close(fig)
+    stats = intensity_stats(clean, damaged, repaired, hole)
+    plots.save_comparison(
+        damaged,
+        repaired,
+        clean,
+        hole,
+        stats,
+        os.path.join(panel_dir, "04_comparison.png"),
+        show_metrics=True,
+    )
+    print(f"wrote panels for {stem}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--frames-dir", required=True)
-    parser.add_argument("--masks-dir", default=None, help="masks for donor frames")
-    parser.add_argument("--out-dir", default="outputs/synthetic")
-    parser.add_argument("--pattern", default="*.fits")
-    parser.add_argument("--target-index", type=int, default=0)
-    parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--max-donors", type=int, default=0)
-    parser.add_argument("--min-donors", type=int, default=3)
-    parser.add_argument("--clip-sigma", type=float, default=3.0)
-    parser.add_argument("--target-dilate", type=int, default=2)
-    parser.add_argument("--donor-dilate", type=int, default=2)
-    parser.add_argument("--peak-flux", type=float, default=15000.0)
-    parser.add_argument("--mask-radius", type=float, default=3.0)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--reconstructions-dir", required=True)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--examples", type=int, default=3)
     parser.add_argument("--seed", type=int, default=11)
-    parser.add_argument("--no-plots", action="store_true")
     args = parser.parse_args()
 
-    cfg = Config().with_updates(
-        max_donors=args.max_donors,
-        min_donors=args.min_donors,
-        clip_sigma=args.clip_sigma,
-        target_dilate=args.target_dilate,
-        donor_dilate=args.donor_dilate,
-    )
-    if not args.masks_dir:
-        print("warning: no --masks-dir; donor frames are assumed clean")
-    paths, images, masks = load_sequence(
-        args.frames_dir,
-        args.masks_dir,
-        args.pattern,
-        require_masks=bool(args.masks_dir),
-    )
-    if not 0 <= args.target_index < len(images):
-        raise SystemExit(
-            f"target-index {args.target_index} outside 0..{len(images) - 1}"
-        )
-    clean = images[args.target_index]
-    if masks[args.target_index].any():
-        print(
-            "warning: the target already has a trail mask; the injected-trail "
-            "ground truth is contaminated. Pick a clean target for the exact tier."
-        )
-    donor_images = [image for i, image in enumerate(images) if i != args.target_index]
-    donor_masks = [mask for i, mask in enumerate(masks) if i != args.target_index]
-    if not donor_images:
-        raise SystemExit("need at least one donor frame")
-
-    rng = np.random.default_rng(args.seed)
-    stars = detect_stars(clean, cfg)
-    if len(stars) == 0:
-        raise SystemExit("no stars detected in the clean target")
-    # Pick from the brighter half so the trail actually matters.
-    bright = np.argsort(stars.flux)[::-1][: max(3, len(stars) // 2)]
-
+    manifest = read_json(args.manifest)
+    config = Config()
     os.makedirs(args.out_dir, exist_ok=True)
-    trials = []
-    for trial in range(args.trials):
-        star_index = int(rng.choice(bright))
-        point = tuple(stars.xy[star_index])
-        angle = float(rng.uniform(0, np.pi))
-        p0, p1 = line_through_point(clean.shape, point, angle)
-        damaged, trail_mask, _ = inject_trail(
-            clean, p0, p1, args.peak_flux, psf_sigma=1.1, mask_radius=args.mask_radius
-        )
-        sky = float(np.median(clean[~trail_mask]))
-        result = reconstruct(damaged, trail_mask, donor_images, donor_masks, cfg)
-        mask_only = np.where(result.hole, sky, damaged)
-        repaired = result.image
-        confidence = result.confidence
-        hole = result.hole
-
-        pixel = {}
-        for label, image in (
-            ("damaged", damaged),
-            ("mask_only", mask_only),
-            ("repaired", repaired),
-        ):
-            pixel[label] = {
-                "psnr": psnr_in_mask(clean, image, hole),
-                "ssim": ssim_in_mask(clean, image, hole),
-            }
-        recovery = flux_recovery(clean, damaged, repaired, hole)
-        rows, star_summary = crossed_star_metrics(
+    fields = [
+        "target",
+        "n_pixels",
+        "reference_mean",
+        "reference_std",
+        "damaged_mean",
+        "damaged_std",
+        "reconstructed_mean",
+        "reconstructed_std",
+        "difference_mean",
+        "difference_std",
+        "mae",
+        "rmse",
+        "p95_abs_difference",
+        "psnr",
+        "ssim",
+        "recovered_fraction",
+        "n_stars",
+        "dmag_median",
+        "dmag_p95_abs",
+        "coverage_1sigma",
+        "coverage_2sigma",
+        "accepted_donors",
+        "used_donors",
+        "total_donors",
+    ]
+    rows = []
+    examples = []
+    for frame in manifest["targets"]:
+        recon_dir = os.path.join(args.reconstructions_dir, frame["stem"])
+        diagnostics_path = os.path.join(recon_dir, "diagnostics.json")
+        if not os.path.exists(diagnostics_path):
+            continue
+        diagnostics = read_json(diagnostics_path)
+        clean, _ = read_fits(frame["clean"])
+        damaged, _ = read_fits(frame["damaged"])
+        repaired, _ = read_fits(os.path.join(recon_dir, "repaired.fits"))
+        confidence, _ = read_fits(os.path.join(recon_dir, "confidence.fits"))
+        sigma, _ = read_fits(os.path.join(recon_dir, "sigma.fits"))
+        hole_data, _ = read_fits(os.path.join(recon_dir, "hole.fits"))
+        hole = hole_data > 0.5
+        stats = intensity_stats(clean, damaged, repaired, hole)
+        star_rows, star_summary = star_delta_magnitudes(
             clean,
-            {"damaged": damaged, "mask_only": mask_only, "repaired": repaired},
-            trail_mask,
-            cfg,
+            {"damaged": damaged, "repaired": repaired},
+            hole,
+            config,
         )
-        coverage = confidence_coverage(clean, repaired, result.sigma, hole)
-        accepted = sum(1 for donor in result.donors if donor.accepted)
-
-        trial_result = {
-            "trial": trial,
-            "target": paths[args.target_index],
-            "star": {"x": point[0], "y": point[1]},
-            "angle_rad": angle,
-            "trail_pixels": int(trail_mask.sum()),
-            "hole_pixels": int(result.hole.sum()),
-            "filled_fraction": result.coverage,
-            "accepted_donors": accepted,
-            "total_donors": len(result.donors),
-            "pixel": pixel,
-            "flux_recovery": recovery,
+        coverage = confidence_coverage(clean, repaired, sigma, hole)
+        metrics = {
+            "target": frame["stem"],
+            "source_frame": frame["source_frame"],
+            "trail": frame["trail"],
+            "pixel": stats,
             "stars": star_summary,
-            "star_rows": rows,
+            "star_rows": star_rows,
             "confidence": coverage,
+            "accepted_donors": diagnostics.get("accepted_donors", 0),
+            "used_donors": diagnostics.get("used_donors", 0),
+            "total_donors": len(diagnostics.get("donors", [])),
+            "coverage": diagnostics.get("coverage", 0.0),
         }
-        trials.append(trial_result)
-        with open(
-            os.path.join(args.out_dir, f"trial_{trial:02d}.json"), "w", encoding="utf-8"
-        ) as handle:
-            json.dump(trial_result, handle, indent=2, default=float)
-
-        if not args.no_plots:
-            save_diagnostic(
-                os.path.join(args.out_dir, f"trial_{trial:02d}.png"),
-                clean,
-                damaged,
-                mask_only,
-                repaired,
-                confidence,
-                hole,
-            )
-
-        print(
-            f"trial {trial}: PSNR {pixel['repaired']['psnr']:.2f} dB, "
-            f"recovered {recovery['recovered_fraction']:.3f}, "
-            f"median dmag {star_summary['repaired']['median']:.4f}, "
-            f"filled {100 * result.coverage:.1f}%"
+        write_json(os.path.join(recon_dir, "metrics.json"), metrics)
+        rows.append(
+            {
+                "target": frame["stem"],
+                "n_pixels": stats["n_pixels"],
+                "reference_mean": stats["reference_mean"],
+                "reference_std": stats["reference_std"],
+                "damaged_mean": stats["damaged_mean"],
+                "damaged_std": stats["damaged_std"],
+                "reconstructed_mean": stats["reconstructed_mean"],
+                "reconstructed_std": stats["reconstructed_std"],
+                "difference_mean": stats["difference_mean"],
+                "difference_std": stats["difference_std"],
+                "mae": stats["mae"],
+                "rmse": stats["rmse"],
+                "p95_abs_difference": stats["p95_abs_difference"],
+                "psnr": stats["psnr"],
+                "ssim": stats["ssim"],
+                "recovered_fraction": stats["recovered_fraction"],
+                "n_stars": star_summary.get("n_stars", 0),
+                "dmag_median": star_summary["repaired"]["median"],
+                "dmag_p95_abs": star_summary["repaired"]["p95_abs"],
+                "coverage_1sigma": coverage["coverage_1sigma"],
+                "coverage_2sigma": coverage["coverage_2sigma"],
+                "accepted_donors": diagnostics.get("accepted_donors", 0),
+                "used_donors": diagnostics.get("used_donors", 0),
+                "total_donors": len(diagnostics.get("donors", [])),
+            }
         )
+        examples.append((frame, diagnostics, recon_dir))
 
-    summary = {
-        "n_trials": len(trials),
-        "psnr_repaired_median": float(
-            np.median([t["pixel"]["repaired"]["psnr"] for t in trials])
-        ),
-        "psnr_damaged_median": float(
-            np.median([t["pixel"]["damaged"]["psnr"] for t in trials])
-        ),
-        "ssim_repaired_median": float(
-            np.nanmedian([t["pixel"]["repaired"]["ssim"] for t in trials])
-        ),
-        "recovered_fraction_median": float(
-            np.nanmedian([t["flux_recovery"]["recovered_fraction"] for t in trials])
-        ),
-        "dmag_repaired_median": float(
-            np.nanmedian([t["stars"]["repaired"]["median"] for t in trials])
-        ),
-        "dmag_repaired_p95_abs_median": float(
-            np.nanmedian([t["stars"]["repaired"]["p95_abs"] for t in trials])
-        ),
-        "dmag_mask_only_median": float(
-            np.nanmedian([t["stars"]["mask_only"]["median"] for t in trials])
-        ),
-        "coverage_1sigma_median": float(
-            np.nanmedian([t["confidence"]["coverage_1sigma"] for t in trials])
-        ),
-        "coverage_2sigma_median": float(
-            np.nanmedian([t["confidence"]["coverage_2sigma"] for t in trials])
-        ),
-        "filled_fraction_median": float(
-            np.median([t["filled_fraction"] for t in trials])
-        ),
-    }
-    with open(
-        os.path.join(args.out_dir, "summary.json"), "w", encoding="utf-8"
-    ) as handle:
-        json.dump(
-            {"summary": summary, "trials": trials}, handle, indent=2, default=float
+    if not rows:
+        raise SystemExit("no reconstructions found")
+    write_csv(os.path.join(args.out_dir, "metrics.csv"), rows, fields)
+    write_markdown(os.path.join(args.out_dir, "metrics.md"), rows, fields)
+    write_json(
+        os.path.join(args.out_dir, "summary.json"),
+        summarize_rows(rows, fields),
+    )
+    plots.save_summary_chart(
+        rows,
+        os.path.join(args.out_dir, "summary_chart.png"),
+    )
+
+    selected = random.Random(args.seed).sample(
+        examples,
+        min(args.examples, len(examples)),
+    )
+    for frame, diagnostics, recon_dir in selected:
+        _draw_panels(
+            frame,
+            diagnostics,
+            recon_dir,
+            os.path.join(args.out_dir, "targets", frame["stem"]),
+            config,
         )
-    print(json.dumps(summary, indent=2))
     print(f"wrote {args.out_dir}")
 
 
