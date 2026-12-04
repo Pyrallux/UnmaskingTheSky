@@ -158,7 +158,7 @@ pytest.ini
 ## References and data
 
 - Kim et al., *STARLINC: Satellite Trail Artifact Removal using Inter-Frame Correlation*, ECCV 2026. Code: <https://github.com/starioKim/STARLINC>. Checkpoints are vendored under `STARLINC/checkpoints`.
+- Masci et al., *The Zwicky Transient Facility: Data Processing, Products, and Archive*, PASP 131 (2018).
+- Duda and Hart, *Use of the Hough transformation to detect lines and curves in pictures*, Communications of the ACM 15 (1972).
+- Fischler and Bolles, *Random sample consensus: A paradigm for model fitting with applications to image analysis and automated cartography*, Communications of the ACM 24 (1981).
 - ZTF and IRSA: <https://irsa.ipac.caltech.edu/>. Data used: field 535, CCD 11, quadrant 3, `zr`, 2019-05-29, 142 exposures; field 382, CCD 10, quadrant 3, `zr`, 2021-02-06; field 590, CCD 5, quadrant 2, `zr`, 2020-06-20.
-- Beroiz, Cabral, Sanchez, *Astroalign: A Python module for astronomical image registration*, Astronomy and Computing 32 (2020).
-- Graham et al., *The Zwicky Transient Facility: Science Objectives*, PASP 131 (2019).
-- Mróz et al., *Impact of the SpaceX Starlink Satellites on the Zwicky Transient Facility Survey Observations*, ApJL 924 (2022).
