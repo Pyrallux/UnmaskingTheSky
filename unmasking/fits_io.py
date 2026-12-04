@@ -8,9 +8,9 @@ from astropy.io import fits
 
 
 def read_fits(path: str, ext: int = 0) -> tuple[np.ndarray, object]:
-    with fits.open(path, memmap=False) as hdul:
-        data = np.asarray(hdul[ext].data, dtype=np.float32)
-        header = hdul[ext].header.copy()
+    with fits.open(path, memmap=False) as hdu_list:
+        data = np.asarray(hdu_list[ext].data, dtype=np.float32)
+        header = hdu_list[ext].header.copy()
     return data, header
 
 
@@ -67,19 +67,22 @@ def frame_stem(path: str) -> str:
 
 
 def background(image: np.ndarray) -> tuple[float, float]:
-    good = image[np.isfinite(image)]
-    if good.size == 0:
+    finite_values = image[np.isfinite(image)]
+    if finite_values.size == 0:
         return 0.0, 1.0
-    median = float(np.median(good))
-    sigma = float(1.4826 * np.median(np.abs(good - median)))
+    median = float(np.median(finite_values))
+    sigma = float(1.4826 * np.median(np.abs(finite_values - median)))
     if not np.isfinite(sigma) or sigma <= 0:
-        sigma = float(np.std(good)) or 1.0
+        sigma = float(np.std(finite_values)) or 1.0
     return median, sigma
 
 
 def robust_range(image: np.ndarray) -> float:
-    good = image[np.isfinite(image)]
-    if good.size == 0:
+    finite_values = image[np.isfinite(image)]
+    if finite_values.size == 0:
         return 1.0
-    low, high = np.percentile(good, [0.1, 99.9])
-    return float(max(high - low, 1.0))
+    low_percentile, high_percentile = np.percentile(
+        finite_values,
+        [0.1, 99.9],
+    )
+    return float(max(high_percentile - low_percentile, 1.0))

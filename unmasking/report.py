@@ -47,19 +47,23 @@ def write_markdown(path: str, rows: list[dict], fields: list[str]) -> None:
         handle.write("\n".join(lines) + "\n")
 
 
+def _finite_column(rows: list[dict], field: str) -> np.ndarray:
+    if field == "target":
+        return np.asarray([], dtype=float)
+    values = []
+    for row in rows:
+        if field not in row:
+            continue
+        value = float(row[field])
+        if np.isfinite(value):
+            values.append(value)
+    return np.asarray(values, dtype=float)
+
+
 def summarize_rows(rows: list[dict], fields: list[str]) -> dict:
     summary = {"n_targets": len(rows)}
     for field in fields:
-        values = np.asarray(
-            [
-                float(row[field])
-                for row in rows
-                if field != "target"
-                and field in row
-                and np.isfinite(float(row[field]))
-            ],
-            dtype=float,
-        )
+        values = _finite_column(rows, field)
         if values.size == 0:
             continue
         summary[field] = {
@@ -73,11 +77,8 @@ def summarize_rows(rows: list[dict], fields: list[str]) -> dict:
 def used_donors(diagnostics: dict) -> list[dict]:
     records = []
     for donor in diagnostics.get("donors", []):
-        if not donor.get("accepted"):
-            continue
-        if "used" in donor and not donor["used"]:
-            continue
-        records.append(donor)
+        if donor.get("accepted") and donor.get("used", True):
+            records.append(donor)
     return records
 
 

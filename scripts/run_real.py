@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+from unmasking.pipeline import missing_mask_stems
+
 FIELDS = {
     "382": {
         "ccd": 10,
@@ -77,39 +79,36 @@ def _download_command(
         "900",
         "--source",
         "irsa",
+        "--date",
+        settings["date"],
     ]
-    command.extend(["--date", settings["date"]])
     return command
 
 
-def _prepare_masks(
+def _ensure_starlinc_masks(
     python: str,
     root: str,
     field: str,
     settings: dict,
     data: str,
-    field_out: str,
     device: str,
     skip_masks: bool,
-) -> tuple[str, str]:
+) -> str:
     frames = os.path.join(data, "frames")
     scale = float(settings["scale"])
     masks_raw = os.path.join(data, f"masks_raw_s{scale}")
-    masks_final = os.path.join(data, "masks_final")
     existing = os.path.join(data, "masks")
-    frame_count = len(glob.glob(os.path.join(frames, "*.fits")))
     if (
         scale == 1.0
         and not glob.glob(os.path.join(masks_raw, "*.fits"))
-        and glob.glob(os.path.join(existing, "*.fits"))
+        and not missing_mask_stems(frames, existing)
     ):
         masks_raw = existing
-    mask_count = len(glob.glob(os.path.join(masks_raw, "*.fits")))
-    if mask_count != frame_count:
+    if missing_mask_stems(frames, masks_raw):
         if os.path.abspath(masks_raw) != os.path.abspath(existing):
             shutil.rmtree(masks_raw, ignore_errors=True)
         skip_masks = False
-    if not skip_masks and not glob.glob(os.path.join(masks_raw, "*.fits")):
+    if not skip_masks and missing_mask_stems(frames, masks_raw):
         run(
             [
                 python,
@@ -131,11 +130,23 @@ def _prepare_masks(
             ],
             root,
         )
-    if len(glob.glob(os.path.join(masks_raw, "*.fits"))) != frame_count:
+    missing_masks = missing_mask_stems(frames, masks_raw)
+    if missing_masks:
         raise SystemExit(
-            f"field {field}: expected {frame_count} masks, "
-            f"found {len(glob.glob(os.path.join(masks_raw, '*.fits')))}"
+            f"field {field}: missing {len(missing_masks)} masks after STARLINC"
         )
+    return masks_raw
+
+
+def _build_target_mask(
+    python: str,
+    root: str,
+    settings: dict,
+    frames: str,
+    masks_raw: str,
+    device: str,
+    scale: float,
+) -> None:
     target_command = [
         python,
         *script("make_target_mask"),
@@ -159,6 +170,39 @@ def _prepare_masks(
     if settings["line_complete"]:
         target_command.append("--line-complete")
     run(target_command, root)
+
+
+def _prepare_masks(
+    python: str,
+    root: str,
+    field: str,
+    settings: dict,
+    data: str,
+    field_out: str,
+    device: str,
+    skip_masks: bool,
+) -> tuple[str, str]:
+    frames = os.path.join(data, "frames")
+    scale = float(settings["scale"])
+    masks_raw = _ensure_starlinc_masks(
+        python,
+        root,
+        field,
+        settings,
+        data,
+        device,
+        skip_masks,
+    )
+    _build_target_mask(
+        python,
+        root,
+        settings,
+        frames,
+        masks_raw,
+        device,
+        scale,
+    )
+    masks_final = os.path.join(data, "masks_final")
     validation_path = os.path.join(field_out, "mask_validation.json")
     run(
         [

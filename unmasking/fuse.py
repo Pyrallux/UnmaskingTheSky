@@ -46,13 +46,23 @@ class Reconstruction:
 
 
 @dataclass
-class _Accepted:
+class PreparedDonor:
     donor: np.ndarray
     valid: np.ndarray
     affine: np.ndarray
     scale: float
     noise: float
     index: int
+
+
+@dataclass
+class FusedTile:
+    rows: np.ndarray
+    cols: np.ndarray
+    values: np.ndarray
+    confidence: np.ndarray
+    sigma: np.ndarray
+    surviving_counts: np.ndarray
 
 
 def _prepare_donor(
@@ -63,7 +73,7 @@ def _prepare_donor(
     donor_mask: np.ndarray,
     index: int,
     config: Config,
-) -> tuple[_Accepted | None, DonorInfo]:
+) -> tuple[PreparedDonor | None, DonorInfo]:
     info = DonorInfo(index=index, accepted=False)
     if donor.shape != target.shape or donor_mask.shape != donor.shape:
         info.reason = "shape mismatch"
@@ -115,7 +125,7 @@ def _prepare_donor(
         return None, info
 
     _, donor_sigma = background(donor)
-    accepted = _Accepted(
+    accepted = PreparedDonor(
         donor=np.asarray(donor, dtype=np.float32),
         valid=valid_base,
         affine=alignment.affine,
@@ -134,7 +144,7 @@ def _prepare_donors(
     donors: list[np.ndarray],
     donor_masks: list[np.ndarray],
     config: Config,
-) -> tuple[list[_Accepted], list[DonorInfo]]:
+) -> tuple[list[PreparedDonor], list[DonorInfo]]:
     accepted = []
     records = []
     for index, (donor, donor_mask) in enumerate(
@@ -166,7 +176,7 @@ def _hole_bounds(hole: np.ndarray) -> tuple[int, int, int, int]:
 
 
 def _fuse_tile(
-    accepted: list[_Accepted],
+    accepted: list[PreparedDonor],
     hole_tile: np.ndarray,
     x_start: int,
     y_start: int,
@@ -175,17 +185,7 @@ def _fuse_tile(
     weights: np.ndarray,
     noise_floor: float,
     config: Config,
-) -> (
-    tuple[
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-    ]
-    | None
-):
+) -> FusedTile | None:
     rows, cols = np.nonzero(hole_tile)
     if rows.size == 0:
         return None
@@ -219,58 +219,61 @@ def _fuse_tile(
         stack[index] = np.where(valid, tile * donor.scale, np.nan)
 
     values = stack[:, rows, cols]
-    n_valid = np.sum(np.isfinite(values), axis=0)
-    enough = n_valid >= config.min_donors
-    if not enough.any():
+    valid_count = np.sum(np.isfinite(values), axis=0)
+    enough_donors = valid_count >= config.min_donors
+    if not enough_donors.any():
         return None
 
-    values = values[:, enough]
+    values = values[:, enough_donors]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         median = np.nanmedian(values, axis=0)
-        mad = 1.4826 * np.nanmedian(np.abs(values - median), axis=0)
+        median_absolute_deviation = 1.4826 * np.nanmedian(
+            np.abs(values - median),
+            axis=0,
+        )
         keep = np.abs(values - median) <= config.clip_sigma * np.maximum(
-            mad,
+            median_absolute_deviation,
             noise_floor,
         )
         values = np.where(keep, values, np.nan)
-        n_surviving = np.sum(np.isfinite(values), axis=0)
-        enough_after_clip = n_surviving >= config.min_donors
+        surviving_count = np.sum(np.isfinite(values), axis=0)
+        enough_after_clip = surviving_count >= config.min_donors
         if not enough_after_clip.any():
             return None
         values = values[:, enough_after_clip]
-        n_surviving = n_surviving[enough_after_clip]
+        surviving_count = surviving_count[enough_after_clip]
         tile_weights = np.broadcast_to(weights[:, None], values.shape)
-        finite = np.isfinite(values)
-        tile_weights = np.where(finite, tile_weights, 0.0)
-        mean = np.nansum(tile_weights * values, axis=0) / np.sum(
+        finite_mask = np.isfinite(values)
+        tile_weights = np.where(finite_mask, tile_weights, 0.0)
+        fused_mean = np.nansum(tile_weights * values, axis=0) / np.sum(
             tile_weights,
             axis=0,
         )
-        spread = np.nanstd(values, axis=0)
+        donor_spread = np.nanstd(values, axis=0)
 
     sigma = np.sqrt(
-        spread**2 / n_surviving
+        donor_spread**2 / surviving_count
         + noise_floor**2
-        + (config.systematic_frac * mean) ** 2
+        + (config.systematic_frac * fused_mean) ** 2
     )
-    confidence = (1.0 - np.exp(-n_surviving / 3.0)) / (
-        1.0 + (spread / (3.0 * noise_floor)) ** 2
+    confidence = (1.0 - np.exp(-surviving_count / 3.0)) / (
+        1.0 + (donor_spread / (3.0 * noise_floor)) ** 2
     )
     confidence = np.clip(confidence, 0.0, 1.0)
-    return (
-        rows[enough][enough_after_clip],
-        cols[enough][enough_after_clip],
-        mean,
+    return FusedTile(
+        rows[enough_donors][enough_after_clip],
+        cols[enough_donors][enough_after_clip],
+        fused_mean,
         confidence,
         sigma,
-        n_surviving,
+        surviving_count,
     )
 
 
 def _fuse_all_tiles(
     result: Reconstruction,
-    accepted: list[_Accepted],
+    accepted: list[PreparedDonor],
     hole: np.ndarray,
     noise_floor: float,
     weights: np.ndarray,
@@ -295,12 +298,13 @@ def _fuse_all_tiles(
         )
         if fused is None:
             continue
-        rows, cols, mean, tile_confidence, tile_sigma, counts = fused
-        result.image[tile_start + rows, x_start + cols] = mean
-        result.confidence[tile_start + rows, x_start + cols] = tile_confidence
-        result.sigma[tile_start + rows, x_start + cols] = tile_sigma
-        result.n_donors[tile_start + rows, x_start + cols] = counts
-        result.filled[tile_start + rows, x_start + cols] = True
+        rows = tile_start + fused.rows
+        cols = x_start + fused.cols
+        result.image[rows, cols] = fused.values
+        result.confidence[rows, cols] = fused.confidence
+        result.sigma[rows, cols] = fused.sigma
+        result.n_donors[rows, cols] = fused.surviving_counts
+        result.filled[rows, cols] = True
 
 
 def _initialize_reconstruction(
@@ -333,7 +337,7 @@ def _prepare_accepted(
     donor_masks: list[np.ndarray],
     config: Config,
     target_stars: Stars,
-) -> list[_Accepted]:
+) -> list[PreparedDonor]:
     accepted, records = _prepare_donors(
         target,
         target_stars,
@@ -351,7 +355,7 @@ def _prepare_accepted(
 
 
 def _fusion_weights(
-    accepted: list[_Accepted],
+    accepted: list[PreparedDonor],
     sky_sigma: float,
 ) -> tuple[float, np.ndarray]:
     noise_floor = max(
@@ -366,6 +370,32 @@ def _fusion_weights(
     return noise_floor, weights
 
 
+def _normalize_inputs(
+    target: np.ndarray,
+    target_mask: np.ndarray,
+    donors: list[np.ndarray],
+    donor_masks: list[np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+    target = np.asarray(target, dtype=np.float32)
+    target_mask = np.asarray(target_mask, dtype=bool)
+    if donor_masks is None:
+        donor_masks = [np.zeros_like(target_mask) for _ in donors]
+    if len(donor_masks) != len(donors):
+        raise ValueError("donor_masks must match donors")
+    return target, target_mask, donor_masks
+
+
+def _resolve_target_stars(
+    target: np.ndarray,
+    hole: np.ndarray,
+    target_stars: Stars | None,
+    config: Config,
+) -> Stars:
+    if target_stars is not None:
+        return target_stars
+    return detect_stars(target, config, exclude=hole)
+
+
 def reconstruct(
     target: np.ndarray,
     target_mask: np.ndarray,
@@ -375,13 +405,12 @@ def reconstruct(
     target_stars: Stars | None = None,
 ) -> Reconstruction:
     config = config or Config()
-    target = np.asarray(target, dtype=np.float32)
-    target_mask = np.asarray(target_mask, dtype=bool)
-    if donor_masks is None:
-        donor_masks = [np.zeros_like(target_mask) for _ in donors]
-    if len(donor_masks) != len(donors):
-        raise ValueError("donor_masks must match donors")
-
+    target, target_mask, donor_masks = _normalize_inputs(
+        target,
+        target_mask,
+        donors,
+        donor_masks,
+    )
     result, sky_sigma = _initialize_reconstruction(
         target,
         target_mask,
@@ -389,10 +418,11 @@ def reconstruct(
     )
     if not result.hole.any() or len(donors) == 0:
         return result
-    target_stars = (
-        target_stars
-        if target_stars is not None
-        else detect_stars(target, config, exclude=result.hole)
+    target_stars = _resolve_target_stars(
+        target,
+        result.hole,
+        target_stars,
+        config,
     )
     if len(target_stars) < 3:
         return result

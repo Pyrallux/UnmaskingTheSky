@@ -3,6 +3,7 @@ import fnmatch
 import glob
 import json
 import os
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -17,22 +18,17 @@ from unmasking.masks import (
 from unmasking.plots import save_mask_overlay
 
 
+@dataclass
+class FrameValidation:
+    record: dict
+    stem: str
+    failure: dict | None
+    fallback_event: dict | None
+
+
 def _matches(path: str, patterns: list[str]) -> bool:
     name = os.path.basename(path)
     return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
-
-
-def _check_record(check) -> dict:
-    return {
-        "ok": check.ok,
-        "reason": check.reason,
-        "pixels": check.pixels,
-        "components": check.components,
-        "length": check.length,
-        "coverage": check.coverage,
-        "max_gap": check.max_gap,
-        "band_fraction": check.band_fraction,
-    }
 
 
 def _truth_check(choice, stem: str, args) -> dict | None:
@@ -65,7 +61,7 @@ def _target_failure(
         "frame": path,
         "stem": stem,
         "reason": reason,
-        "check": _check_record(choice.check),
+        "check": asdict(choice.check),
     }
     if truth is not None:
         failure["truth"] = truth
@@ -77,7 +73,7 @@ def _target_failure(
     )
     if choice.fallback_mask is not None:
         failure["fallback"] = (
-            _check_record(choice.fallback_check)
+            asdict(choice.fallback_check)
             if choice.fallback_check is not None
             else None
         )
@@ -110,9 +106,178 @@ def _fallback_event(
         "frame": path,
         "stem": stem,
         "starlinc_reason": raw_check.reason,
-        "starlinc": _check_record(raw_check),
-        "hough": _check_record(choice.check),
+        "starlinc": asdict(raw_check),
+        "hough": asdict(choice.check),
     }
+
+
+def _load_frame(path: str, args) -> tuple[str, np.ndarray, np.ndarray]:
+    stem = frame_stem(path)
+    image, _ = read_fits(path)
+    mask_path = os.path.join(args.masks_dir, stem + ".fits")
+    if not os.path.exists(mask_path):
+        raise SystemExit(f"missing mask for {path}")
+    return stem, image, read_mask(mask_path)
+
+
+def _build_choice(
+    raw_mask: np.ndarray,
+    image: np.ndarray,
+    args,
+    config: Config,
+) -> MaskChoice:
+    return choose_trail_mask(
+        raw_mask,
+        image,
+        config,
+        allow_hough=args.fallback == "hough",
+        hough_threshold=args.hough_threshold,
+        hough_max_gap=args.hough_max_gap,
+    )
+
+
+def _write_final_mask(args, stem: str, choice: MaskChoice) -> str:
+    output = os.path.join(args.out_dir, stem + ".fits")
+    write_mask(output, choice.mask)
+    return output
+
+
+def _write_target_masks(
+    args,
+    stem: str,
+    raw_mask: np.ndarray,
+    choice: MaskChoice,
+) -> tuple[str, str]:
+    target_dir = os.path.join(args.out_dir, "target_masks")
+    os.makedirs(target_dir, exist_ok=True)
+    raw_target = os.path.join(target_dir, stem + "_starlinc.fits")
+    final_target = os.path.join(target_dir, stem + "_final.fits")
+    write_mask(raw_target, raw_mask)
+    write_mask(final_target, choice.mask)
+    return raw_target, final_target
+
+
+def _write_success_overlay(
+    args,
+    stem: str,
+    image: np.ndarray,
+    raw_mask: np.ndarray,
+) -> None:
+    if not args.success_dir:
+        return
+    save_mask_overlay(
+        image,
+        raw_mask,
+        os.path.join(args.success_dir, stem + "_starlinc.png"),
+        "STARLINC mask accepted",
+    )
+
+
+def _build_record(
+    path: str,
+    output: str,
+    is_target: bool,
+    accepted: bool,
+    choice: MaskChoice,
+    raw_sources: dict[str, str],
+    stem: str,
+) -> dict:
+    source = choice.source
+    raw_source = raw_sources.get(stem, "")
+    if source == "starlinc" and raw_source:
+        source = raw_source
+    return {
+        "frame": path,
+        "mask": output,
+        "target": is_target,
+        "accepted": accepted,
+        "source": source,
+        "raw_source": raw_source,
+        "check": asdict(choice.check),
+    }
+
+
+def _record_target_outputs(
+    args,
+    stem: str,
+    raw_mask: np.ndarray,
+    choice: MaskChoice,
+    image: np.ndarray,
+    accepted: bool,
+    record: dict,
+) -> None:
+    raw_target, final_target = _write_target_masks(
+        args,
+        stem,
+        raw_mask,
+        choice,
+    )
+    record["starlinc_mask"] = raw_target
+    record["final_mask"] = final_target
+    if accepted and choice.source != "hough_fallback":
+        _write_success_overlay(args, stem, image, raw_mask)
+
+
+def _fallback_event_for_target(
+    is_target: bool,
+    path: str,
+    stem: str,
+    image: np.ndarray,
+    raw_mask: np.ndarray,
+    choice: MaskChoice,
+    config: Config,
+    failures_dir: str,
+) -> dict | None:
+    if not is_target or choice.source != "hough_fallback":
+        return None
+    return _fallback_event(
+        path,
+        stem,
+        image,
+        raw_mask,
+        choice,
+        config,
+        failures_dir,
+    )
+
+
+def _attach_validation_details(
+    record: dict,
+    truth: dict | None,
+    choice: MaskChoice,
+) -> None:
+    if truth is not None:
+        record["truth"] = truth
+    if choice.fallback_check is not None:
+        record["fallback"] = asdict(choice.fallback_check)
+
+
+def _failure_for_target(
+    is_target: bool,
+    accepted: bool,
+    path: str,
+    stem: str,
+    image: np.ndarray,
+    raw_mask: np.ndarray,
+    choice: MaskChoice,
+    truth: dict | None,
+    truth_ok: bool,
+    args,
+    failures_dir: str,
+) -> dict | None:
+    if not is_target or accepted:
+        return None
+    return _target_failure(
+        path,
+        stem,
+        image,
+        raw_mask,
+        choice,
+        truth,
+        truth_ok,
+        args,
+        failures_dir,
+    )
 
 
 def _process_frame(
@@ -121,88 +286,61 @@ def _process_frame(
     config: Config,
     failures_dir: str,
     raw_sources: dict[str, str],
-) -> tuple[dict, str, dict | None, dict | None]:
-    stem = frame_stem(path)
-    image, _ = read_fits(path)
-    mask_path = os.path.join(args.masks_dir, stem + ".fits")
-    if not os.path.exists(mask_path):
-        raise SystemExit(f"missing mask for {path}")
-    raw_mask = read_mask(mask_path)
+) -> FrameValidation:
+    stem, image, raw_mask = _load_frame(path, args)
     is_target = _matches(path, args.target)
-    choice: MaskChoice = choose_trail_mask(
-        raw_mask,
-        image,
-        config,
-        allow_hough=args.fallback == "hough",
-        hough_threshold=args.hough_threshold,
-        hough_max_gap=args.hough_max_gap,
-    )
+    choice = _build_choice(raw_mask, image, args, config)
     truth = _truth_check(choice, stem, args) if is_target else None
     truth_ok = truth is None or truth["recall"] >= args.min_truth_recall
     accepted = (choice.check.ok and truth_ok) or not is_target
-    output = os.path.join(args.out_dir, stem + ".fits")
-    write_mask(output, choice.mask)
-    source = choice.source
-    raw_source = raw_sources.get(stem, "")
-    if source == "starlinc" and raw_source:
-        source = raw_source
-    record = {
-        "frame": path,
-        "mask": output,
-        "target": is_target,
-        "accepted": accepted,
-        "source": source,
-        "raw_source": raw_source,
-        "check": _check_record(choice.check),
-    }
+    output = _write_final_mask(args, stem, choice)
+    record = _build_record(
+        path,
+        output,
+        is_target,
+        accepted,
+        choice,
+        raw_sources,
+        stem,
+    )
     if is_target:
-        target_dir = os.path.join(args.out_dir, "target_masks")
-        os.makedirs(target_dir, exist_ok=True)
-        raw_target = os.path.join(target_dir, stem + "_starlinc.fits")
-        final_target = os.path.join(target_dir, stem + "_final.fits")
-        write_mask(raw_target, raw_mask)
-        write_mask(final_target, choice.mask)
-        record["starlinc_mask"] = raw_target
-        record["final_mask"] = final_target
-        if accepted and args.success_dir and choice.source != "hough_fallback":
-            save_mask_overlay(
-                image,
-                raw_mask,
-                os.path.join(args.success_dir, stem + "_starlinc.png"),
-                "STARLINC mask accepted",
-            )
-    fallback_event = None
-    if is_target and choice.source == "hough_fallback":
-        fallback_event = _fallback_event(
-            path,
-            stem,
-            image,
-            raw_mask,
-            choice,
-            config,
-            failures_dir,
-        )
-    if truth is not None:
-        record["truth"] = truth
-    if choice.fallback_check is not None:
-        record["fallback"] = _check_record(choice.fallback_check)
-    failure = None
-    if is_target and not accepted:
-        failure = _target_failure(
-            path,
-            stem,
-            image,
-            raw_mask,
-            choice,
-            truth,
-            truth_ok,
+        _record_target_outputs(
             args,
-            failures_dir,
+            stem,
+            raw_mask,
+            choice,
+            image,
+            accepted,
+            record,
         )
-    return record, stem, failure, fallback_event
+    fallback_event = _fallback_event_for_target(
+        is_target,
+        path,
+        stem,
+        image,
+        raw_mask,
+        choice,
+        config,
+        failures_dir,
+    )
+    _attach_validation_details(record, truth, choice)
+    failure = _failure_for_target(
+        is_target,
+        accepted,
+        path,
+        stem,
+        image,
+        raw_mask,
+        choice,
+        truth,
+        truth_ok,
+        args,
+        failures_dir,
+    )
+    return FrameValidation(record, stem, failure, fallback_event)
 
 
-def main() -> None:
+def _parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--frames-dir", required=True)
     parser.add_argument("--masks-dir", required=True)
@@ -220,54 +358,69 @@ def main() -> None:
     parser.add_argument("--truth-dir", default=None)
     parser.add_argument("--min-truth-recall", type=float, default=0.0)
     parser.add_argument("--pattern", default="*.fits")
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    if args.target_manifest:
-        with open(args.target_manifest, encoding="utf-8") as handle:
-            manifest = json.load(handle)
-        args.target.extend(
-            frame["stem"] + ".fits" for frame in manifest.get("targets", [])
-        )
-    paths = sorted(glob.glob(os.path.join(args.frames_dir, args.pattern)))
-    if not paths:
-        raise SystemExit(f"no frames matching {args.pattern!r}")
-    if args.target and not any(_matches(path, args.target) for path in paths):
-        raise SystemExit("no frame matched a --target pattern")
-    failures_dir = args.failures_dir or os.path.join(args.out_dir, "failures")
-    os.makedirs(args.out_dir, exist_ok=True)
-    os.makedirs(failures_dir, exist_ok=True)
-    config = Config()
+
+def _load_target_patterns(args) -> None:
+    if not args.target_manifest:
+        return
+    with open(args.target_manifest, encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    args.target.extend(
+        frame["stem"] + ".fits" for frame in manifest.get("targets", [])
+    )
+
+
+def _load_raw_sources(masks_dir: str) -> dict[str, str]:
     raw_sources = {}
-    raw_manifest = os.path.join(args.masks_dir, "mask_manifest.json")
-    if os.path.exists(raw_manifest):
-        with open(raw_manifest, encoding="utf-8") as handle:
-            for entry in json.load(handle).get("frames", []):
-                raw_sources[frame_stem(entry["frame"])] = entry.get(
-                    "source",
-                    "",
-                )
+    raw_manifest = os.path.join(masks_dir, "mask_manifest.json")
+    if not os.path.exists(raw_manifest):
+        return raw_sources
+    with open(raw_manifest, encoding="utf-8") as handle:
+        for entry in json.load(handle).get("frames", []):
+            raw_sources[frame_stem(entry["frame"])] = entry.get("source", "")
+    return raw_sources
+
+
+def _validate_all(
+    paths: list[str],
+    args,
+    config: Config,
+    failures_dir: str,
+    raw_sources: dict[str, str],
+) -> tuple[list[dict], list[str], list[str], list[dict], list[dict]]:
     records = []
     accepted_targets = []
     failed_targets = []
     failures = []
     fallback_events = []
     for path in paths:
-        record, stem, failure, fallback_event = _process_frame(
+        result = _process_frame(
             path,
             args,
             config,
             failures_dir,
             raw_sources,
         )
-        records.append(record)
-        if record["target"] and record["accepted"]:
-            accepted_targets.append(stem)
-        if failure is not None:
-            failed_targets.append(stem)
-            failures.append(failure)
-        if fallback_event is not None:
-            fallback_events.append(fallback_event)
+        records.append(result.record)
+        if result.record["target"] and result.record["accepted"]:
+            accepted_targets.append(result.stem)
+        if result.failure is not None:
+            failed_targets.append(result.stem)
+            failures.append(result.failure)
+        if result.fallback_event is not None:
+            fallback_events.append(result.fallback_event)
+    return records, accepted_targets, failed_targets, failures, fallback_events
 
+
+def _write_manifest(
+    args,
+    records: list[dict],
+    accepted_targets: list[str],
+    failed_targets: list[str],
+    failures: list[dict],
+    fallback_events: list[dict],
+) -> None:
     manifest = {
         "frames_dir": os.path.abspath(args.frames_dir),
         "masks_dir": os.path.abspath(args.masks_dir),
@@ -290,6 +443,29 @@ def main() -> None:
         f"failed targets {len(failed_targets)}"
     )
     print(f"wrote {manifest_path}")
+
+
+def main() -> None:
+    args = _parse_args()
+    _load_target_patterns(args)
+    paths = sorted(glob.glob(os.path.join(args.frames_dir, args.pattern)))
+    if not paths:
+        raise SystemExit(f"no frames matching {args.pattern!r}")
+    if args.target and not any(_matches(path, args.target) for path in paths):
+        raise SystemExit("no frame matched a --target pattern")
+    failures_dir = args.failures_dir or os.path.join(args.out_dir, "failures")
+    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(failures_dir, exist_ok=True)
+    config = Config()
+    raw_sources = _load_raw_sources(args.masks_dir)
+    results = _validate_all(
+        paths,
+        args,
+        config,
+        failures_dir,
+        raw_sources,
+    )
+    _write_manifest(args, *results)
 
 
 if __name__ == "__main__":

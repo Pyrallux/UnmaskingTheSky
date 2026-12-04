@@ -2,11 +2,13 @@ import cv2
 import numpy as np
 import pytest
 
+import unmasking.masks as masks_module
 from tests.helpers import inject_test_trail, render_star_field
-from unmasking.align import estimate_similarity
+from unmasking.align import Alignment, estimate_similarity
 from unmasking.config import Config
 from unmasking.fuse import reconstruct
 from unmasking.masks import (
+    _coverage_and_gap,
     check_trail_mask,
     choose_trail_mask,
     hough_trail_mask,
@@ -18,7 +20,7 @@ from unmasking.metrics import (
     psnr_in_mask,
     star_delta_magnitudes,
 )
-from unmasking.pipeline import select_donor_indices
+from unmasking.pipeline import missing_mask_stems, select_donor_indices
 from unmasking.plots import (
     _crop_reference,
     _donor_crop_side,
@@ -26,9 +28,12 @@ from unmasking.plots import (
     _fusion_canvas,
     _project_corners,
     _rgba_layer,
+    save_comparison,
+    save_feature_panel,
     save_fusion_panel,
+    save_match_panel,
 )
-from unmasking.stars import detect_stars
+from unmasking.stars import Stars, detect_stars
 from unmasking.synthetic import inject_trail
 
 
@@ -229,6 +234,66 @@ def test_trail_mask_validation_rejects_scattered_blobs():
     assert check.reason
 
 
+def test_coverage_and_gap_reports_missing_span():
+    mask = np.zeros((128, 128), dtype=bool)
+    mask[64, 10:50] = True
+    mask[64, 90:120] = True
+    coverage, max_gap = _coverage_and_gap(
+        mask,
+        1.0,
+        0.0,
+        0.0,
+        64.0,
+        10.0,
+        120.0,
+    )
+    assert coverage < 1.0
+    assert max_gap > 30.0
+
+
+def test_trail_mask_validation_rejects_gap(monkeypatch):
+    metrics = masks_module._LineMetrics(500, 1, 100.0, 1.0, 20.0, 1.0)
+    monkeypatch.setattr(
+        masks_module,
+        "_line_metrics",
+        lambda mask: metrics,
+    )
+    check = check_trail_mask(
+        np.ones((64, 64), dtype=bool),
+        Config().with_updates(mask_min_coverage=0.0),
+    )
+    assert not check.ok
+    assert "gap too large" in check.reason
+
+
+def test_mask_choice_reports_clean_and_failed():
+    image = np.full((64, 64), 200.0, dtype=np.float32)
+    empty = np.zeros(image.shape, dtype=bool)
+    for allow_hough in (False, True):
+        clean = choose_trail_mask(
+            empty,
+            image,
+            Config(),
+            allow_hough=allow_hough,
+        )
+        assert clean.source == "clean"
+        assert not clean.mask.any()
+
+    rng = np.random.default_rng(2)
+    scattered = np.zeros(image.shape, dtype=bool)
+    for _ in range(20):
+        row, col = rng.integers(10, 52, 2)
+        scattered[row : row + 3, col : col + 3] = True
+    failed = choose_trail_mask(
+        scattered,
+        image,
+        Config(),
+        allow_hough=False,
+    )
+    assert failed.source == "failed"
+    assert np.array_equal(failed.mask, scattered)
+
+
 def test_mask_choice_falls_back_to_hough():
     rng = np.random.default_rng(0)
     image = np.full((256, 256), 200.0, dtype=np.float32)
@@ -261,12 +326,39 @@ def test_intensity_stats_reports_mean_std_and_score():
     assert stats["ssim"] == pytest.approx(1.0)
 
 
+def test_missing_mask_stems_ignores_extra_masks(tmp_path):
+    frames_dir = tmp_path / "frames"
+    masks_dir = tmp_path / "masks"
+    frames_dir.mkdir()
+    masks_dir.mkdir()
+    for stem in ("a", "b"):
+        (frames_dir / f"{stem}.fits").touch()
+    (masks_dir / "a.fits").touch()
+    assert missing_mask_stems(str(frames_dir), str(masks_dir)) == {"b"}
+    (masks_dir / "b.fits").touch()
+    assert not missing_mask_stems(str(frames_dir), str(masks_dir))
+    (masks_dir / "stale.fits").touch()
+    assert not missing_mask_stems(str(frames_dir), str(masks_dir))
+
+
 def test_select_donor_indices_excludes_target_and_prefers_neighbours():
     indices = select_donor_indices(50, 100, 5, excluded={49})
     assert len(indices) == 5
     assert 50 not in indices
     assert 49 not in indices
     assert max(abs(index - 50) for index in indices) <= 5
+
+
+def test_starlinc_default_injection_keeps_trail_on_zero_image():
+    pytest.importorskip("starlinc")
+    image = np.zeros((64, 64), dtype=np.float32)
+    damaged, mask, metadata = inject_trail(
+        image,
+        np.random.default_rng(3),
+    )
+    assert mask.any()
+    assert damaged.max() > 0
+    assert metadata["length_px"] > 0
 
 
 def test_synthetic_injection_returns_clean_damaged_mask_and_metadata():
@@ -296,6 +388,73 @@ def test_truth_overlap_reports_recall_and_precision():
     assert overlap["pixels"] == 9
     assert overlap["recall"] == pytest.approx(6 / 9)
     assert overlap["precision"] == pytest.approx(6 / 9)
+
+
+def test_feature_and_match_panels_write_pngs(tmp_path):
+    rng = np.random.default_rng(4)
+    image = render_star_field((64, 64), 20, rng, sky=100.0)
+    stars = Stars(
+        np.array([10.0, 20.0]),
+        np.array([12.0, 22.0]),
+        np.array([100.0, 100.0]),
+        np.array([1000.0, 1000.0]),
+    )
+    feature_path = tmp_path / "features.png"
+    match_path = tmp_path / "matches.png"
+    save_feature_panel(
+        image,
+        image,
+        stars,
+        stars,
+        str(feature_path),
+    )
+    alignment = Alignment(
+        np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        2,
+        0.1,
+        True,
+        source_indices=np.array([0]),
+        destination_indices=np.array([0]),
+    )
+    save_match_panel(
+        image,
+        image,
+        stars,
+        stars,
+        alignment,
+        str(match_path),
+    )
+    assert feature_path.stat().st_size > 0
+    assert match_path.stat().st_size > 0
+
+
+def test_comparison_panels_write_pngs(tmp_path):
+    original = np.linspace(0.0, 1.0, 32 * 32, dtype=np.float32).reshape(
+        32,
+        32,
+    )
+    reconstructed = original.copy()
+    mask = np.zeros(original.shape, dtype=bool)
+    mask[8:16, 8:16] = True
+    synthetic_path = tmp_path / "synthetic.png"
+    real_path = tmp_path / "real.png"
+    save_comparison(
+        original,
+        reconstructed,
+        str(synthetic_path),
+        starlinc_mask=mask,
+        hole=mask,
+        synthetic=True,
+    )
+    save_comparison(
+        original,
+        reconstructed,
+        str(real_path),
+        starlinc_mask=mask,
+        synthetic=False,
+    )
+    assert synthetic_path.stat().st_size > 0
+    assert real_path.stat().st_size > 0
 
 
 def test_fusion_panel_projects_corners_and_writes_png(tmp_path):
@@ -382,20 +541,23 @@ def test_fusion_canvas_blends_donors_at_half_alpha():
         margin + dx : margin + dx + size,
     ]
     shift = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]])
-    canvas, warped_reference, translation, width, height, layers = (
-        _fusion_canvas(
-            reference.astype(np.float32),
-            [
-                (
-                    donor.astype(np.float32),
-                    shift,
-                    np.ones(donor.shape, dtype=bool),
-                )
-            ],
-        )
+    fusion = _fusion_canvas(
+        reference.astype(np.float32),
+        [
+            (
+                donor.astype(np.float32),
+                shift,
+                np.ones(donor.shape, dtype=bool),
+            )
+        ],
     )
+    canvas = fusion.canvas
+    translation = fusion.translation
+    width = fusion.width
+    height = fusion.height
+    layers = fusion.layers
     assert width > size
-    reference_alpha = warped_reference[..., 3] > 0.5
+    reference_alpha = fusion.warped_reference[..., 3] > 0.5
     donor_alpha = np.zeros(canvas.shape[:2], dtype=np.float32)
     for _, valid, matrix in layers:
         donor_alpha = np.maximum(
@@ -431,6 +593,6 @@ def test_fusion_canvas_blends_donors_at_half_alpha():
         atol=1e-5,
     )
     assert np.allclose(
-        warped_reference[..., 3][reference_alpha],
+        fusion.warped_reference[..., 3][reference_alpha],
         1.0,
     )

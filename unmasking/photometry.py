@@ -101,6 +101,33 @@ def _aperture_saturated(
     )
 
 
+def _is_clean_aperture(
+    target: np.ndarray,
+    warped_donor: np.ndarray,
+    x: float,
+    y: float,
+    target_hole: np.ndarray,
+    donor_invalid: np.ndarray,
+    config: Config,
+) -> bool:
+    radius = config.annulus_outer
+    if aperture_touches(target_hole, x, y, radius) or aperture_touches(
+        donor_invalid,
+        x,
+        y,
+        radius,
+    ):
+        return False
+    if _aperture_saturated(target, x, y, config) or _aperture_saturated(
+        warped_donor,
+        x,
+        y,
+        config,
+    ):
+        return False
+    return True
+
+
 def _clean_star_flux(
     target: np.ndarray,
     warped_donor: np.ndarray,
@@ -110,14 +137,15 @@ def _clean_star_flux(
     donor_invalid: np.ndarray,
     config: Config,
 ) -> tuple[float, float, float, float] | None:
-    radius = config.annulus_outer
-    if aperture_touches(target_hole, x, y, radius):
-        return None
-    if aperture_touches(donor_invalid, x, y, radius):
-        return None
-    if _aperture_saturated(target, x, y, config):
-        return None
-    if _aperture_saturated(warped_donor, x, y, config):
+    if not _is_clean_aperture(
+        target,
+        warped_donor,
+        x,
+        y,
+        target_hole,
+        donor_invalid,
+        config,
+    ):
         return None
     target_measure = aperture_flux(target, x, y, config)
     donor_measure = aperture_flux(warped_donor, x, y, config)

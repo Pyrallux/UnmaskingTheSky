@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 import cv2
 import matplotlib
@@ -36,8 +37,13 @@ def _show_gray(axis, image: np.ndarray, lower: float, upper: float) -> None:
     axis.axis("off")
 
 
-def _to_u8(image: np.ndarray) -> np.ndarray:
-    lower, upper = _limits(image)
+def _to_uint8(
+    image: np.ndarray,
+    lower: float | None = None,
+    upper: float | None = None,
+) -> np.ndarray:
+    if lower is None or upper is None:
+        lower, upper = _limits(image)
     scaled = (np.nan_to_num(image, nan=lower) - lower) / (upper - lower)
     return np.clip(scaled * 255.0, 0, 255).astype(np.uint8)
 
@@ -47,9 +53,10 @@ def _gray_rgb(
     lower: float,
     upper: float,
 ) -> np.ndarray:
-    scaled = (np.nan_to_num(image, nan=lower) - lower) / (upper - lower)
-    scaled = np.clip(scaled * 255.0, 0, 255).astype(np.uint8)
-    return cv2.cvtColor(scaled, cv2.COLOR_GRAY2RGB)
+    return cv2.cvtColor(
+        _to_uint8(image, lower, upper),
+        cv2.COLOR_GRAY2RGB,
+    )
 
 
 def _image_row(
@@ -135,7 +142,9 @@ def save_feature_panel(
     path: str,
 ) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    canvas, target_width, gap = _side_by_side(target, donor)
+    canvas, starts = _image_row([target, donor])
+    target_width = starts[0][1]
+    gap = starts[1][0] - target_width
     for x, y in target_stars.xy:
         cv2.circle(
             canvas,
@@ -171,21 +180,6 @@ def save_feature_panel(
     _save(fig, path, "Visualization of Detected Features")
 
 
-def _side_by_side(
-    target: np.ndarray,
-    donor: np.ndarray,
-) -> tuple[np.ndarray, int, int]:
-    target_rgb = cv2.cvtColor(_to_u8(target), cv2.COLOR_GRAY2RGB)
-    donor_rgb = cv2.cvtColor(_to_u8(donor), cv2.COLOR_GRAY2RGB)
-    gap = IMAGE_GAP_PX
-    height = max(target_rgb.shape[0], donor_rgb.shape[0])
-    width = target_rgb.shape[1] + gap + donor_rgb.shape[1]
-    canvas = np.full((height, width, 3), 255, dtype=np.uint8)
-    canvas[: target_rgb.shape[0], : target_rgb.shape[1]] = target_rgb
-    canvas[: donor_rgb.shape[0], target_rgb.shape[1] + gap :] = donor_rgb
-    return canvas, target_rgb.shape[1], gap
-
-
 def save_match_panel(
     target: np.ndarray,
     donor: np.ndarray,
@@ -195,10 +189,8 @@ def save_match_panel(
     path: str,
 ) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    canvas, target_width, gap = _side_by_side(target, donor)
-    donor_offset = target_width + gap
-    donor_width = canvas.shape[1] - donor_offset
-    starts = [(0, target_width), (donor_offset, donor_width)]
+    canvas, starts = _image_row([target, donor])
+    donor_offset = starts[1][0]
     if (
         alignment.source_indices is None
         or alignment.destination_indices is None
@@ -224,7 +216,7 @@ def save_match_panel(
         donor_x, donor_y = donor_stars.xy[int(donor_index)]
         target_point = (int(round(target_x)), int(round(target_y)))
         donor_point = (
-            int(round(donor_x)) + target_width + gap,
+            int(round(donor_x)) + donor_offset,
             int(round(donor_y)),
         )
         cv2.line(
@@ -347,18 +339,21 @@ def _crop_donor(
     return cropped, matrix[:2], cropped_valid
 
 
+@dataclass
+class FusionCanvas:
+    canvas: np.ndarray
+    warped_reference: np.ndarray
+    translation: np.ndarray
+    width: int
+    height: int
+    layers: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+
+
 def _fusion_canvas(
     reference: np.ndarray,
     donors: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
     reference_matrix: np.ndarray | None = None,
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    int,
-    int,
-    list[tuple[np.ndarray, np.ndarray, np.ndarray]],
-]:
+) -> FusionCanvas:
     layers = []
     if reference_matrix is None:
         reference_matrix = np.eye(3, dtype=np.float64)
@@ -404,7 +399,7 @@ def _fusion_canvas(
         )
         alpha = warped[..., 3:4] * 0.5
         canvas = canvas * (1.0 - alpha) + warped[..., :3] * alpha
-    return (
+    return FusionCanvas(
         canvas,
         warped_reference,
         translation,
@@ -464,22 +459,19 @@ def save_fusion_panel(
         )
         for index, (image, affine, valid) in enumerate(selected)
     ]
-    (
-        canvas,
-        warped_reference,
-        translation,
-        width,
-        height,
-        layers,
-    ) = _fusion_canvas(cropped, cropped_donors, reference_matrix)
+    fusion = _fusion_canvas(cropped, cropped_donors, reference_matrix)
     donor_mean = _donor_mean_canvas(
-        layers,
-        translation,
-        width,
-        height,
+        fusion.layers,
+        fusion.translation,
+        fusion.width,
+        fusion.height,
     )
-    alpha = warped_reference[..., 3:4]
-    canvas = canvas * (1.0 - alpha) + donor_mean * alpha
+    alpha = fusion.warped_reference[..., 3:4]
+    canvas = fusion.canvas * (1.0 - alpha) + donor_mean * alpha
+    width = fusion.width
+    height = fusion.height
+    translation = fusion.translation
+    layers = fusion.layers
     fig, axis = plt.subplots(figsize=(10, 7), dpi=150)
     axis.imshow(canvas, extent=(0, width, height, 0))
     anchors = (

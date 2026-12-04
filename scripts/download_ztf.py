@@ -102,6 +102,25 @@ def _longest_sequence(rows: list[dict], max_gap: float) -> list[dict]:
     return max(groups, key=len)
 
 
+def _clean_irsa_row(raw: dict) -> dict:
+    return {
+        str(key).strip(): (value.strip() if isinstance(value, str) else value)
+        for key, value in raw.items()
+    }
+
+
+def _valid_file_fraction_day(row: dict, date: str) -> bool:
+    value = row.get("filefracday")
+    if not value:
+        return False
+    fraction = str(value).split(".")[0].zfill(14)
+    if not fraction.isdigit():
+        return False
+    if date and fraction[:8] != date.replace("-", ""):
+        return False
+    return True
+
+
 def _parse_irsa_rows(text: str, args) -> list[dict]:
     rows = []
     reader = csv.DictReader(
@@ -112,32 +131,22 @@ def _parse_irsa_rows(text: str, args) -> list[dict]:
         )
     )
     for raw in reader:
-        row = {
-            str(key).strip(): (
-                value.strip() if isinstance(value, str) else value
-            )
-            for key, value in raw.items()
-        }
-        if not row.get("filefracday"):
-            continue
-        frac = str(row["filefracday"]).split(".")[0].zfill(14)
-        if not frac.isdigit():
-            continue
-        if args.date and frac[:8] != args.date.replace("-", ""):
+        row = _clean_irsa_row(raw)
+        if not _valid_file_fraction_day(row, args.date):
             continue
         rows.append(row)
     return rows
 
 
 def fetch_irsa_rows(args, session: requests.Session) -> list[dict]:
-    where = (
+    filter_expression = (
         f"field={args.field} AND ccdid={args.ccd} AND qid={args.qid} "
         f"AND filtercode='{args.filter}'"
     )
-    params = {
+    query_parameters = {
         "POS": f"{args.ra},{args.dec}",
         "SIZE": str(args.search_size),
-        "WHERE": where,
+        "WHERE": filter_expression,
         "COLUMNS": COLUMNS,
         "CT": "csv",
     }
@@ -145,7 +154,7 @@ def fetch_irsa_rows(args, session: requests.Session) -> list[dict]:
         try:
             response = session.get(
                 SEARCH_URL,
-                params=params,
+                params=query_parameters,
                 timeout=args.timeout,
             )
             response.raise_for_status()
@@ -162,16 +171,20 @@ def fetch_irsa_rows(args, session: requests.Session) -> list[dict]:
 
 
 def build_url(row: dict, args) -> str:
-    frac = str(row["filefracday"]).split(".")[0].zfill(14)
-    year, mmdd, fracday = frac[:4], frac[4:8], frac[8:14]
+    fraction = str(row["filefracday"]).split(".")[0].zfill(14)
+    year, month_day, fraction_day = (
+        fraction[:4],
+        fraction[4:8],
+        fraction[8:14],
+    )
     field = int(float(row.get("field", args.field)))
     ccd = int(float(row.get("ccdid", args.ccd)))
     qid = int(float(row.get("qid", args.qid)))
     filtercode = row.get("filtercode", args.filter)
     imgtypecode = row.get("imgtypecode") or "o"
     path = (
-        f"{DATA_URL}/{year}/{mmdd}/{fracday}/"
-        f"ztf_{frac}_{field:06d}_{filtercode}_c{ccd:02d}_{imgtypecode}_q{qid}_sciimg.fits"
+        f"{DATA_URL}/{year}/{month_day}/{fraction_day}/"
+        f"ztf_{fraction}_{field:06d}_{filtercode}_c{ccd:02d}_{imgtypecode}_q{qid}_sciimg.fits"
     )
     if args.cutout_arcsec > 0:
         path += "?" + urlencode(
@@ -181,6 +194,25 @@ def build_url(row: dict, args) -> str:
             }
         )
     return path
+
+
+def _write_response(response, path: str) -> None:
+    with open(path, "wb") as handle:
+        handle.writelines(response.iter_content(chunk_size=1 << 20))
+
+
+def _finish_download(partial: str, destination: str) -> None:
+    with open(partial, "rb") as handle:
+        magic = handle.read(2)
+    if magic == b"\x1f\x8b":
+        with (
+            gzip.open(partial, "rb") as source,
+            open(destination, "wb") as target,
+        ):
+            target.write(source.read())
+        os.remove(partial)
+    else:
+        os.replace(partial, destination)
 
 
 def download(
@@ -204,25 +236,10 @@ def download(
                     print(f"404 {url}")
                     return False
                 response.raise_for_status()
-                with open(partial, "wb") as handle:
-                    handle.writelines(
-                        response.iter_content(chunk_size=1 << 20)
-                    )
-            with open(partial, "rb") as handle:
-                magic = handle.read(2)
-            if magic == b"\x1f\x8b":
-                with (
-                    gzip.open(partial, "rb") as source,
-                    open(destination, "wb") as target,
-                ):
-                    target.write(source.read())
-                os.remove(partial)
-            else:
-                os.replace(partial, destination)
+                _write_response(response, partial)
+            _finish_download(partial, destination)
             size_mb = os.path.getsize(destination) / 1e6
-            print(
-                f"wrote {os.path.basename(destination)} " f"({size_mb:.2f} MB)"
-            )
+            print(f"wrote {os.path.basename(destination)} ({size_mb:.2f} MB)")
             return True
         except requests.RequestException as error:
             if os.path.exists(partial):
@@ -236,8 +253,8 @@ def download(
     return False
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _parse_args():
+    parser = argparse.ArgumentParser()
     parser.add_argument("--out", default="data/ztf_20190529")
     parser.add_argument("--ra", type=float, default=255.8535)
     parser.add_argument("--dec", type=float, default=12.0503)
@@ -288,20 +305,47 @@ def main() -> None:
     parser.add_argument("--retries", type=int, default=4)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def _fetch_rows(args, session: requests.Session) -> list[dict]:
+    if args.source != "skyvision":
+        return fetch_irsa_rows(args, session)
+    try:
+        return fetch_skyvision_rows(args, session)
+    except SystemExit as error:
+        print(f"warning: {error}; falling back to IRSA")
+        return fetch_irsa_rows(args, session)
+
+
+def _write_manifests(args, manifest: list[dict]) -> None:
+    os.makedirs(args.out, exist_ok=True)
+    with open(
+        os.path.join(args.out, "manifest.json"), "w", encoding="utf-8"
+    ) as handle:
+        json.dump(
+            {"query": vars(args), "exposures": manifest}, handle, indent=2
+        )
+    if args.dry_run:
+        return
+    with open(
+        os.path.join(args.out, "manifest.csv"),
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(manifest[0]))
+        writer.writeheader()
+        writer.writerows(manifest)
+
+
+def main() -> None:
+    args = _parse_args()
     session = requests.Session()
     session.headers.update(
         {"User-Agent": "UnmaskingTheSky/0.1 (course project)"}
     )
-    if args.source == "skyvision":
-        try:
-            rows = fetch_skyvision_rows(args, session)
-        except SystemExit as error:
-            print(f"warning: {error}; falling back to IRSA")
-            rows = fetch_irsa_rows(args, session)
-    else:
-        rows = fetch_irsa_rows(args, session)
+    rows = _fetch_rows(args, session)
     rows.sort(
         key=lambda row: str(row.get("obsdate") or row.get("filefracday", ""))
     )
@@ -318,13 +362,13 @@ def main() -> None:
     manifest = []
     for index, row in enumerate(rows):
         url = build_url(row, args)
-        frac = str(row["filefracday"]).split(".")[0].zfill(14)
-        destination = os.path.join(frames_dir, f"ztf_{frac}.fits")
+        fraction = str(row["filefracday"]).split(".")[0].zfill(14)
+        destination = os.path.join(frames_dir, f"ztf_{fraction}.fits")
         manifest.append(
             {
                 "path": destination,
                 "url": url,
-                "filefracday": frac,
+                "filefracday": fraction,
                 "obsdate": row.get("obsdate"),
                 "expid": row.get("expid"),
                 "seeing": row.get("seeing"),
@@ -336,24 +380,7 @@ def main() -> None:
             print(f"{index:3d} {url}")
             continue
         download(url, destination, session, args)
-
-    os.makedirs(args.out, exist_ok=True)
-    with open(
-        os.path.join(args.out, "manifest.json"), "w", encoding="utf-8"
-    ) as handle:
-        json.dump(
-            {"query": vars(args), "exposures": manifest}, handle, indent=2
-        )
-    if not args.dry_run:
-        with open(
-            os.path.join(args.out, "manifest.csv"),
-            "w",
-            newline="",
-            encoding="utf-8",
-        ) as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(manifest[0]))
-            writer.writeheader()
-            writer.writerows(manifest)
+    _write_manifests(args, manifest)
     print(f"wrote {args.out}")
 
 

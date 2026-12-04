@@ -222,11 +222,11 @@ def aperture_flux(
         return Flux(np.nan, np.nan)
     sky, noise = sky_statistics
     aperture = (radius <= config.aperture_radius) & finite
-    n_good = int(aperture.sum())
-    if n_good == 0:
+    good_pixel_count = int(aperture.sum())
+    if good_pixel_count == 0:
         return Flux(np.nan, np.nan)
     flux = float(np.sum(patch[aperture] - sky))
-    error = float(noise * np.sqrt(n_good))
+    error = float(noise * np.sqrt(good_pixel_count))
     return Flux(flux, error)
 
 

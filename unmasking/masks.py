@@ -31,6 +31,16 @@ class MaskChoice:
     fallback_check: TrailMaskCheck | None = None
 
 
+@dataclass
+class _LineMetrics:
+    pixels: int
+    components: int
+    length: float
+    coverage: float
+    max_gap: float
+    band_fraction: float
+
+
 def dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0:
         return np.asarray(mask, dtype=bool)
@@ -66,51 +76,59 @@ def hough_trail_mask(
         lines = lines[:, 0]
     height, width = image.shape
     margin = 3
-    for x0, y0, x1, y1 in lines:
-        on_left = max(x0, x1) <= margin
-        on_right = min(x0, x1) >= width - 1 - margin
-        on_top = max(y0, y1) <= margin
-        on_bottom = min(y0, y1) >= height - 1 - margin
-        if on_left or on_right or on_top or on_bottom:
+    for start_x, start_y, end_x, end_y in lines:
+        if _is_border_line(
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            width,
+            height,
+            margin,
+        ):
             continue
         cv2.line(
             mask,
-            (int(x0), int(y0)),
-            (int(x1), int(y1)),
+            (int(start_x), int(start_y)),
+            (int(end_x), int(end_y)),
             1,
             thickness=3,
         )
     return dilate(mask.astype(bool), 2)
 
 
-def _line_metrics(mask: np.ndarray) -> dict:
-    pixels = int(mask.sum())
-    components, labels, stats, _ = cv2.connectedComponentsWithStats(
-        mask.astype(np.uint8),
-        8,
+def _is_border_line(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    width: int,
+    height: int,
+    margin: int,
+) -> bool:
+    return (
+        max(start_x, end_x) <= margin
+        or min(start_x, end_x) >= width - 1 - margin
+        or max(start_y, end_y) <= margin
+        or min(start_y, end_y) >= height - 1 - margin
     )
-    if pixels == 0 or components <= 1:
-        return {
-            "pixels": pixels,
-            "components": max(components - 1, 0),
-            "length": 0.0,
-            "coverage": 0.0,
-            "max_gap": 0.0,
-            "band_fraction": 0.0,
-        }
 
+
+def _largest_component(
+    labels: np.ndarray,
+    stats: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
     largest_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     rows, cols = np.nonzero(labels == largest_label)
     if len(cols) < 10:
-        return {
-            "pixels": pixels,
-            "components": components - 1,
-            "length": 0.0,
-            "coverage": 0.0,
-            "max_gap": 0.0,
-            "band_fraction": 0.0,
-        }
+        return None
+    return rows, cols
 
+
+def _fit_line(
+    rows: np.ndarray,
+    cols: np.ndarray,
+) -> tuple[float, float, float, float, float, float]:
     vector_x, vector_y, origin_x, origin_y = cv2.fitLine(
         np.column_stack([cols, rows]).astype(np.float32),
         cv2.DIST_L2,
@@ -118,13 +136,23 @@ def _line_metrics(mask: np.ndarray) -> dict:
         0.01,
         0.01,
     ).ravel()
-    norm = max(float(np.hypot(vector_x, vector_y)), 1e-9)
-    vector_x = float(vector_x / norm)
-    vector_y = float(vector_y / norm)
-    along = (cols - origin_x) * vector_x + (rows - origin_y) * vector_y
-    start, end = np.percentile(along, [1, 99])
-    length = float(end - start)
+    vector_length = max(float(np.hypot(vector_x, vector_y)), 1e-9)
+    vector_x = float(vector_x / vector_length)
+    vector_y = float(vector_y / vector_length)
+    projected = (cols - origin_x) * vector_x + (rows - origin_y) * vector_y
+    start, end = np.percentile(projected, [1, 99])
+    return vector_x, vector_y, origin_x, origin_y, float(start), float(end)
 
+
+def _coverage_and_gap(
+    mask: np.ndarray,
+    vector_x: float,
+    vector_y: float,
+    origin_x: float,
+    origin_y: float,
+    start: float,
+    end: float,
+) -> tuple[float, float]:
     positions = np.arange(start, end + 1.0, 1.0)
     offsets = np.arange(-12.0, 12.5, 0.5)
     sample_x = origin_x + positions[:, None] * vector_x
@@ -143,28 +171,78 @@ def _line_metrics(mask: np.ndarray) -> dict:
     coverage = float(covered.mean()) if covered.size else 0.0
 
     max_gap = 0.0
-    gap_start = None
+    gap_start_index = None
     for index, is_covered in enumerate(covered):
-        if not is_covered and gap_start is None:
-            gap_start = index
-        elif is_covered and gap_start is not None:
-            max_gap = max(max_gap, float(index - gap_start))
-            gap_start = None
+        if not is_covered and gap_start_index is None:
+            gap_start_index = index
+        elif is_covered and gap_start_index is not None:
+            max_gap = max(
+                max_gap,
+                float(index - gap_start_index),
+            )
+            gap_start_index = None
+    return coverage, max_gap
 
-    all_rows, all_cols = np.nonzero(mask)
-    distance = np.abs(
-        (all_cols - origin_x) * vector_y - (all_rows - origin_y) * vector_x
+
+def _band_fraction(
+    mask: np.ndarray,
+    vector_x: float,
+    vector_y: float,
+    origin_x: float,
+    origin_y: float,
+) -> float:
+    rows, cols = np.nonzero(mask)
+    distance_to_line = np.abs(
+        (cols - origin_x) * vector_y - (rows - origin_y) * vector_x
     )
-    band_fraction = float(np.mean(distance <= 12.0))
+    return float(np.mean(distance_to_line <= 12.0))
 
-    return {
-        "pixels": pixels,
-        "components": components - 1,
-        "length": length,
-        "coverage": coverage,
-        "max_gap": max_gap,
-        "band_fraction": band_fraction,
-    }
+
+def _line_metrics(mask: np.ndarray) -> _LineMetrics:
+    mask = np.asarray(mask, dtype=bool)
+    pixels = int(mask.sum())
+    components, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8),
+        8,
+    )
+    component_count = max(components - 1, 0)
+    component = (
+        _largest_component(labels, stats)
+        if pixels and components > 1
+        else None
+    )
+    if component is None:
+        return _LineMetrics(pixels, component_count, 0.0, 0.0, 0.0, 0.0)
+
+    rows, cols = component
+    vector_x, vector_y, origin_x, origin_y, start, end = _fit_line(
+        rows,
+        cols,
+    )
+    coverage, max_gap = _coverage_and_gap(
+        mask,
+        vector_x,
+        vector_y,
+        origin_x,
+        origin_y,
+        start,
+        end,
+    )
+    band_fraction = _band_fraction(
+        mask,
+        vector_x,
+        vector_y,
+        origin_x,
+        origin_y,
+    )
+    return _LineMetrics(
+        pixels,
+        component_count,
+        end - start,
+        coverage,
+        max_gap,
+        band_fraction,
+    )
 
 
 def complete_trail_line(mask: np.ndarray, thickness: int = 7) -> np.ndarray:
@@ -175,8 +253,8 @@ def complete_trail_line(mask: np.ndarray, thickness: int = 7) -> np.ndarray:
     )
     if count <= 1:
         return mask
-    label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    rows, cols = np.nonzero(labels == label)
+    largest_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    rows, cols = np.nonzero(labels == largest_label)
     if len(cols) < 10:
         return mask
     vector_x, vector_y, origin_x, origin_y = cv2.fitLine(
@@ -232,28 +310,27 @@ def check_trail_mask(mask: np.ndarray, config: Config) -> TrailMaskCheck:
         int(config.mask_min_pixels_fraction * mask.size),
     )
     minimum_length = config.mask_min_length_fraction * min(mask.shape)
-    if metrics["pixels"] == 0:
+    if metrics.pixels == 0:
         reason = "empty mask"
-    elif metrics["pixels"] < minimum_pixels:
-        reason = f"too few pixels ({metrics['pixels']} < {minimum_pixels})"
-    elif metrics["length"] < minimum_length:
+    elif metrics.pixels < minimum_pixels:
+        reason = f"too few pixels ({metrics.pixels} < {minimum_pixels})"
+    elif metrics.length < minimum_length:
         reason = (
-            f"line too short ({metrics['length']:.1f} < "
-            f"{minimum_length:.1f})"
+            f"line too short ({metrics.length:.1f} < " f"{minimum_length:.1f})"
         )
-    elif metrics["coverage"] < config.mask_min_coverage:
+    elif metrics.coverage < config.mask_min_coverage:
         reason = (
-            f"coverage too low ({metrics['coverage']:.3f} < "
+            f"coverage too low ({metrics.coverage:.3f} < "
             f"{config.mask_min_coverage:.3f})"
         )
-    elif metrics["max_gap"] > config.mask_max_gap:
+    elif metrics.max_gap > config.mask_max_gap:
         reason = (
-            f"gap too large ({metrics['max_gap']:.1f} > "
+            f"gap too large ({metrics.max_gap:.1f} > "
             f"{config.mask_max_gap})"
         )
-    elif metrics["band_fraction"] < config.mask_min_band_fraction:
+    elif metrics.band_fraction < config.mask_min_band_fraction:
         reason = (
-            f"scattered mask ({metrics['band_fraction']:.3f} < "
+            f"scattered mask ({metrics.band_fraction:.3f} < "
             f"{config.mask_min_band_fraction:.3f})"
         )
     else:
@@ -261,12 +338,12 @@ def check_trail_mask(mask: np.ndarray, config: Config) -> TrailMaskCheck:
     return TrailMaskCheck(
         ok=not reason,
         reason=reason,
-        pixels=metrics["pixels"],
-        components=metrics["components"],
-        length=metrics["length"],
-        coverage=metrics["coverage"],
-        max_gap=metrics["max_gap"],
-        band_fraction=metrics["band_fraction"],
+        pixels=metrics.pixels,
+        components=metrics.components,
+        length=metrics.length,
+        coverage=metrics.coverage,
+        max_gap=metrics.max_gap,
+        band_fraction=metrics.band_fraction,
     )
 
 
@@ -279,9 +356,9 @@ def choose_trail_mask(
     hough_max_gap: int = 12,
 ) -> MaskChoice:
     starlinc_mask = np.asarray(starlinc_mask, dtype=bool)
-    check = check_trail_mask(starlinc_mask, config)
-    if check.ok:
-        return MaskChoice(starlinc_mask, "starlinc", check)
+    starlinc_check = check_trail_mask(starlinc_mask, config)
+    if starlinc_check.ok:
+        return MaskChoice(starlinc_mask, "starlinc", starlinc_check)
 
     fallback_mask = None
     fallback_check = None
@@ -301,28 +378,26 @@ def choose_trail_mask(
                 fallback_check,
             )
 
-    if not starlinc_mask.any() and (
-        fallback_mask is None or not fallback_mask.any()
-    ):
-        return MaskChoice(
-            np.zeros_like(starlinc_mask, dtype=bool),
-            "clean",
-            check,
-            fallback_mask,
-            fallback_check,
-        )
-    if not starlinc_mask.any() and fallback_mask is not None:
+    if not starlinc_mask.any():
+        if fallback_mask is None or not fallback_mask.any():
+            return MaskChoice(
+                np.zeros_like(starlinc_mask, dtype=bool),
+                "clean",
+                starlinc_check,
+                fallback_mask,
+                fallback_check,
+            )
         return MaskChoice(
             fallback_mask,
             "failed",
-            fallback_check or check,
+            fallback_check or starlinc_check,
             fallback_mask,
             fallback_check,
         )
     return MaskChoice(
         starlinc_mask,
         "failed",
-        check,
+        starlinc_check,
         fallback_mask,
         fallback_check,
     )

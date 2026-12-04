@@ -13,16 +13,16 @@ def normalize(frames_dir: str, pattern: str = "*.fits") -> None:
     max_height = 0
     max_width = 0
     for path in frames:
-        with fits.open(path, memmap=False) as hdul:
-            height, width = hdul[0].data.shape
+        with fits.open(path, memmap=False) as hdu_list:
+            height, width = hdu_list[0].data.shape
         max_height = max(max_height, height)
         max_width = max(max_width, width)
 
     print(f"Padding all frames to {max_height}x{max_width} float32")
     for path in frames:
-        with fits.open(path, memmap=False) as hdul:
-            data = np.asarray(hdul[0].data, dtype=np.float32)
-            header = hdul[0].header.copy()
+        with fits.open(path, memmap=False) as hdu_list:
+            data = np.asarray(hdu_list[0].data, dtype=np.float32)
+            header = hdu_list[0].header.copy()
         height, width = data.shape
         if height < max_height or width < max_width:
             finite = data[np.isfinite(data)]

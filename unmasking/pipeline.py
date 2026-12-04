@@ -5,7 +5,7 @@ import os
 
 import numpy as np
 
-from .fits_io import frame_stem, read_fits, read_mask
+from .fits_io import frame_stem
 
 
 def local_path(value: str) -> str:
@@ -25,36 +25,20 @@ def find_mask(masks_dir: str | None, frame_path: str) -> str | None:
     return None
 
 
-def load_sequence(
+def missing_mask_stems(
     frames_dir: str,
-    masks_dir: str | None = None,
+    masks_dir: str,
     pattern: str = "*.fits",
-    require_masks: bool = False,
-) -> tuple[list[str], list[np.ndarray], list[np.ndarray]]:
-    paths = sorted(glob.glob(os.path.join(frames_dir, pattern)))
-    if not paths:
-        raise FileNotFoundError(
-            f"no frames matching {pattern!r} in {frames_dir}"
-        )
-    images = []
-    masks = []
-    for path in paths:
-        image, _ = read_fits(path)
-        mask_path = find_mask(masks_dir, path)
-        if mask_path is None and require_masks:
-            raise FileNotFoundError(f"no mask for {path} in {masks_dir}")
-        if mask_path is None:
-            mask = np.zeros(image.shape, dtype=bool)
-        else:
-            mask = read_mask(mask_path)
-        if mask.shape != image.shape:
-            raise ValueError(
-                f"mask shape {mask.shape} != image shape {image.shape}: "
-                f"{mask_path}"
-            )
-        images.append(image)
-        masks.append(mask)
-    return paths, images, masks
+) -> set[str]:
+    frame_stems = {
+        frame_stem(path)
+        for path in glob.glob(os.path.join(frames_dir, pattern))
+    }
+    mask_stems = {
+        frame_stem(path)
+        for path in glob.glob(os.path.join(masks_dir, "*.fits"))
+    }
+    return frame_stems - mask_stems
 
 
 def evenly_spaced(items: list, maximum: int) -> list:

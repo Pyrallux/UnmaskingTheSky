@@ -25,6 +25,8 @@ def _starlinc_trail(
         * (high - low)
     )
     limit = float(np.nanmax(image))
+    if not np.isfinite(limit) or limit <= 0:
+        limit = float(np.nanmax(trail))
     damaged = np.clip(image.astype(np.float32) + trail, 0.0, limit)
     mask = np.zeros(image.shape, dtype=np.uint8)
     cv2.line(
@@ -49,14 +51,14 @@ def _starlinc_trail(
     return damaged.astype(np.float32), mask.astype(bool), metadata
 
 
-def inject_trail(
+def _manual_trail(
     image: np.ndarray,
     rng: np.random.Generator,
-    start: tuple[float, float] | None = None,
-    end: tuple[float, float] | None = None,
-    peak: float | None = None,
-    sigma: float | None = None,
-    mask_thickness: int = 3,
+    start: tuple[float, float] | None,
+    end: tuple[float, float] | None,
+    peak: float | None,
+    sigma: float | None,
+    mask_thickness: int,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     try:
         from starlinc.synthetic import render_psf_trail, sample_segment
@@ -66,14 +68,6 @@ def inject_trail(
             "install it with pip install -e STARLINC"
         ) from error
 
-    if (
-        start is None
-        and end is None
-        and peak is None
-        and sigma is None
-        and mask_thickness == 3
-    ):
-        return _starlinc_trail(image, rng)
     height, width = image.shape
     if start is None or end is None:
         start, end, angle, length = sample_segment(height, width, rng)
@@ -123,3 +117,32 @@ def inject_trail(
         "mask_thickness_px": int(mask_thickness),
     }
     return damaged.astype(np.float32), mask.astype(bool), metadata
+
+
+def inject_trail(
+    image: np.ndarray,
+    rng: np.random.Generator,
+    start: tuple[float, float] | None = None,
+    end: tuple[float, float] | None = None,
+    peak: float | None = None,
+    sigma: float | None = None,
+    mask_thickness: int = 3,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    use_starlinc_distribution = (
+        start is None
+        and end is None
+        and peak is None
+        and sigma is None
+        and mask_thickness == 3
+    )
+    if use_starlinc_distribution:
+        return _starlinc_trail(image, rng)
+    return _manual_trail(
+        image,
+        rng,
+        start,
+        end,
+        peak,
+        sigma,
+        mask_thickness,
+    )

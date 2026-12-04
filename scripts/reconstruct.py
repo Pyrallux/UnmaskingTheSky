@@ -92,6 +92,46 @@ def _write_arrays(out_dir: str, result) -> None:
     )
 
 
+def _choose_donor_paths(
+    all_paths: list[str],
+    frames_dir: str,
+    pattern: str,
+    target_path: str,
+    target_stem: str,
+    excluded_stems: set[str],
+    max_donors: int,
+) -> list[str]:
+    target_index = next(
+        (
+            index
+            for index, path in enumerate(all_paths)
+            if frame_stem(path) == target_stem
+        ),
+        None,
+    )
+    if target_index is None:
+        donor_paths = _find_donors(
+            frames_dir,
+            pattern,
+            target_path,
+            excluded_stems,
+        )
+        return evenly_spaced(donor_paths, max_donors)
+    excluded_indices = {
+        index
+        for index, path in enumerate(all_paths)
+        if os.path.abspath(path) == target_path
+        or frame_stem(path) in excluded_stems
+    }
+    donor_indices = select_donor_indices(
+        target_index,
+        len(all_paths),
+        max_donors,
+        excluded_indices,
+    )
+    return [all_paths[index] for index in donor_indices]
+
+
 def _write_diagnostics(
     out_dir: str,
     target_path: str,
@@ -167,36 +207,15 @@ def main() -> None:
     target_mask = read_mask(target_mask_path)
     all_paths = sorted(glob.glob(os.path.join(args.frames_dir, args.pattern)))
     target_stem = frame_stem(target_path)
-    target_index = next(
-        (
-            index
-            for index, path in enumerate(all_paths)
-            if frame_stem(path) == target_stem
-        ),
-        None,
+    donor_paths = _choose_donor_paths(
+        all_paths,
+        args.frames_dir,
+        args.pattern,
+        target_path,
+        target_stem,
+        set(args.exclude_stem),
+        args.max_donors,
     )
-    excluded_indices = {
-        index
-        for index, path in enumerate(all_paths)
-        if os.path.abspath(path) == target_path
-        or frame_stem(path) in set(args.exclude_stem)
-    }
-    if target_index is None:
-        donor_paths = _find_donors(
-            args.frames_dir,
-            args.pattern,
-            target_path,
-            set(args.exclude_stem),
-        )
-        donor_paths = evenly_spaced(donor_paths, args.max_donors)
-    else:
-        donor_indices = select_donor_indices(
-            target_index,
-            len(all_paths),
-            args.max_donors,
-            excluded_indices,
-        )
-        donor_paths = [all_paths[index] for index in donor_indices]
     if not donor_paths:
         raise SystemExit("no donor frames")
     donors, donor_masks, donor_mask_paths = _load_donors(

@@ -17,13 +17,13 @@ def psnr_in_mask(
     valid = mask & np.isfinite(reference) & np.isfinite(test)
     if not valid.any():
         return float("nan")
-    mse = float(np.mean((reference[valid] - test[valid]) ** 2))
-    if mse <= 0:
+    mean_squared_error = float(np.mean((reference[valid] - test[valid]) ** 2))
+    if mean_squared_error <= 0:
         return float("inf")
     scale = (
         robust_range(reference) if data_range is None else float(data_range)
     )
-    return float(10.0 * np.log10(scale**2 / mse))
+    return float(10.0 * np.log10(scale**2 / mean_squared_error))
 
 
 def ssim_in_mask(
@@ -148,44 +148,22 @@ def _unblended(star: Stars, index: int, min_separation: float) -> bool:
     return bool(distances.min() >= min_separation)
 
 
-def select_crossed_stars(
-    stars: Stars,
-    mask: np.ndarray,
-    config: Config,
-    min_separation: float = 12.0,
-) -> list[int]:
-    selected = []
-    for index, (x, y) in enumerate(stars.xy):
-        if not aperture_touches(
-            mask,
-            x,
-            y,
-            config.aperture_radius + 1.0,
-        ):
-            continue
-        if not _unblended(stars, index, min_separation):
-            continue
-        selected.append(index)
-    return selected
-
-
 def dmag(flux: float, reference_flux: float) -> float:
     if not (np.isfinite(flux) and flux > 0 and reference_flux > 0):
         return float("nan")
     return float(-2.5 * np.log10(flux / reference_flux))
 
 
-def star_delta_magnitudes(
+def _selected_star_measurements(
     reference: np.ndarray,
-    images: dict[str, np.ndarray],
     mask: np.ndarray,
     config: Config,
-    min_snr: float = 20.0,
-    min_separation: float = 12.0,
-    max_stars: int = 200,
-) -> tuple[list[dict], dict]:
+    min_snr: float,
+    min_separation: float,
+    max_stars: int,
+) -> list[tuple[float, float, float, float]]:
     stars = detect_stars(reference, config, max_stars=max_stars)
-    rows = []
+    selected = []
     for index, (x, y) in enumerate(stars.xy):
         if not aperture_touches(
             mask,
@@ -208,21 +186,52 @@ def star_delta_magnitudes(
         )
         if reference_snr < min_snr:
             continue
-        row = {
-            "x": float(x),
-            "y": float(y),
-            "reference_flux": float(reference_measure.flux),
-            "reference_snr": float(reference_snr),
-        }
-        for label, image in images.items():
-            measure = aperture_flux(image, x, y, config)
-            row[f"{label}_flux"] = float(measure.flux)
-            row[f"{label}_dmag"] = dmag(
-                measure.flux,
-                reference_measure.flux,
-            )
-        rows.append(row)
+        selected.append((x, y, reference_measure.flux, reference_snr))
+    return selected
 
+
+def _star_row(
+    x: float,
+    y: float,
+    reference_flux: float,
+    reference_snr: float,
+    images: dict[str, np.ndarray],
+    config: Config,
+) -> dict:
+    row = {
+        "x": float(x),
+        "y": float(y),
+        "reference_flux": float(reference_flux),
+        "reference_snr": float(reference_snr),
+    }
+    for label, image in images.items():
+        measure = aperture_flux(image, x, y, config)
+        row[f"{label}_flux"] = float(measure.flux)
+        row[f"{label}_dmag"] = dmag(measure.flux, reference_flux)
+    return row
+
+
+def star_delta_magnitudes(
+    reference: np.ndarray,
+    images: dict[str, np.ndarray],
+    mask: np.ndarray,
+    config: Config,
+    min_snr: float = 20.0,
+    min_separation: float = 12.0,
+    max_stars: int = 200,
+) -> tuple[list[dict], dict]:
+    selected = _selected_star_measurements(
+        reference,
+        mask,
+        config,
+        min_snr,
+        min_separation,
+        max_stars,
+    )
+    rows = [
+        _star_row(x, y, flux, snr, images, config)
+        for x, y, flux, snr in selected
+    ]
     summary = {
         label: summarize([row[f"{label}_dmag"] for row in rows])
         for label in images

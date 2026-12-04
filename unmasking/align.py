@@ -15,7 +15,6 @@ from .stars import Stars, detect_stars
 class Alignment:
     affine: np.ndarray | None
     n_inliers: int
-    n_matches: int
     residual: float
     ok: bool
     source_indices: np.ndarray | None = None
@@ -43,14 +42,14 @@ def _triangle_descriptors(
     )
     sides = np.stack([first_second, first_third, second_third], axis=1)
     sorted_sides = np.sort(sides, axis=1)
-    short = sorted_sides[:, 0]
-    middle = sorted_sides[:, 1]
-    long_side = sorted_sides[:, 2]
-    which = np.argmax(sides, axis=1)
+    short_side = sorted_sides[:, 0]
+    middle_side = sorted_sides[:, 1]
+    longest_side = sorted_sides[:, 2]
+    longest_side_index = np.argmax(sides, axis=1)
 
-    vertex_a = np.choose(which, [0, 0, 1])
-    vertex_b = np.choose(which, [1, 2, 2])
-    vertex_c = np.choose(which, [2, 1, 0])
+    vertex_a = np.choose(longest_side_index, [0, 0, 1])
+    vertex_b = np.choose(longest_side_index, [1, 2, 2])
+    vertex_c = np.choose(longest_side_index, [2, 1, 0])
     point_a = triangle_points[np.arange(len(indices)), vertex_a]
     point_b = triangle_points[np.arange(len(indices)), vertex_b]
     point_c = triangle_points[np.arange(len(indices)), vertex_c]
@@ -58,18 +57,27 @@ def _triangle_descriptors(
     cross = (point_b[:, 0] - point_a[:, 0]) * (
         point_c[:, 1] - point_a[:, 1]
     ) - (point_b[:, 1] - point_a[:, 1]) * (point_c[:, 0] - point_a[:, 0])
-    swap = cross < 0
-    vertex_a[swap], vertex_b[swap] = vertex_b[swap], vertex_a[swap]
-    point_a[swap], point_b[swap] = point_b[swap].copy(), point_a[swap].copy()
+    needs_swap = cross < 0
+    vertex_a[needs_swap], vertex_b[needs_swap] = (
+        vertex_b[needs_swap],
+        vertex_a[needs_swap],
+    )
+    point_a[needs_swap], point_b[needs_swap] = (
+        point_b[needs_swap].copy(),
+        point_a[needs_swap].copy(),
+    )
 
     double_area = np.abs(cross)
     valid = (
-        (long_side >= min_side)
-        & (short > 0)
-        & (double_area > 0.01 * long_side * long_side)
+        (longest_side >= min_side)
+        & (short_side > 0)
+        & (double_area > 0.01 * longest_side * longest_side)
     )
     descriptors = np.column_stack(
-        [short[valid] / long_side[valid], middle[valid] / long_side[valid]]
+        [
+            short_side[valid] / longest_side[valid],
+            middle_side[valid] / longest_side[valid],
+        ]
     )
     local_vertices = np.column_stack([vertex_a, vertex_b, vertex_c])[valid]
     triangle_indices = np.take_along_axis(
@@ -90,14 +98,18 @@ def _triangle_matches(
     if len(source_descriptors) == 0 or len(destination_descriptors) == 0:
         return np.empty((0, 3, 2)), np.empty((0, 3, 2))
 
-    tree = cKDTree(destination_descriptors)
-    distances, indices = tree.query(source_descriptors, k=1, workers=-1)
-    keep = distances < config.align_desc_tol
+    descriptor_tree = cKDTree(destination_descriptors)
+    descriptor_distances, descriptor_indices = descriptor_tree.query(
+        source_descriptors,
+        k=1,
+        workers=-1,
+    )
+    keep = descriptor_distances < config.align_desc_tol
     if not keep.any():
         return np.empty((0, 3, 2)), np.empty((0, 3, 2))
     return (
         source_points[source_triangles[keep]],
-        destination_points[destination_triangles[indices[keep]]],
+        destination_points[destination_triangles[descriptor_indices[keep]]],
     )
 
 
@@ -166,31 +178,31 @@ def _best_triangle_model(
     destination_all: np.ndarray,
     config: Config,
 ) -> tuple[np.ndarray | None, int]:
-    n_candidates = len(source_triangles)
-    sample = np.arange(n_candidates)
-    if n_candidates > 1000:
+    candidate_count = len(source_triangles)
+    candidate_indices = np.arange(candidate_count)
+    if candidate_count > 1000:
         rng = np.random.default_rng(0)
-        sample = rng.choice(n_candidates, 1000, replace=False)
+        candidate_indices = rng.choice(candidate_count, 1000, replace=False)
 
     best_affine = None
-    best_count = 0
-    for index in sample:
+    best_inlier_count = 0
+    for index in candidate_indices:
         affine = _fit_similarity(
             source_triangles[index],
             destination_triangles[index],
         )
         if affine is None:
             continue
-        count, _ = _count_inliers(
+        inlier_count, _ = _count_inliers(
             affine,
             source_all,
             destination_all,
             config.align_ransac_px,
         )
-        if count > best_count:
-            best_count = count
+        if inlier_count > best_inlier_count:
+            best_inlier_count = inlier_count
             best_affine = affine
-    return best_affine, best_count
+    return best_affine, best_inlier_count
 
 
 def _refine_model(
@@ -205,10 +217,13 @@ def _refine_model(
         destination_all,
         config.align_ransac_px,
     )
-    inliers = residual < config.align_ransac_px
-    if inliers.sum() < 3:
+    inlier_mask = residual < config.align_ransac_px
+    if inlier_mask.sum() < 3:
         return affine
-    return _fit_similarity(source_all[inliers], destination_all[inliers])
+    return _fit_similarity(
+        source_all[inlier_mask],
+        destination_all[inlier_mask],
+    )
 
 
 def estimate_similarity(
@@ -223,20 +238,19 @@ def estimate_similarity(
     )
     pairs = _triangle_pairs(source_triangles, destination_triangles)
     if len(pairs) < 3:
-        return Alignment(None, 0, len(pairs), np.inf, False)
+        return Alignment(None, 0, np.inf, False)
 
     source_all = pairs[:, :2]
     destination_all = pairs[:, 2:]
-    n_matches = len(source_all)
-    best_affine, best_count = _best_triangle_model(
+    best_affine, best_inlier_count = _best_triangle_model(
         source_triangles,
         destination_triangles,
         source_all,
         destination_all,
         config,
     )
-    if best_affine is None or best_count < 3:
-        return Alignment(None, best_count, n_matches, np.inf, False)
+    if best_affine is None or best_inlier_count < 3:
+        return Alignment(None, best_inlier_count, np.inf, False)
 
     affine = _refine_model(
         best_affine,
@@ -245,7 +259,7 @@ def estimate_similarity(
         config,
     )
     if affine is None:
-        return Alignment(None, 0, n_matches, np.inf, False)
+        return Alignment(None, 0, np.inf, False)
 
     _, residual = _count_inliers(
         affine,
@@ -253,32 +267,34 @@ def estimate_similarity(
         destination_all,
         config.align_ransac_px,
     )
-    inliers = residual < config.align_ransac_px
-    n_inliers = int(inliers.sum())
+    inlier_mask = residual < config.align_ransac_px
+    n_inliers = int(inlier_mask.sum())
     median_residual = (
-        float(np.median(residual[inliers])) if n_inliers else np.inf
+        float(np.median(residual[inlier_mask])) if n_inliers else np.inf
     )
     ok = (
         n_inliers >= config.align_min_inliers
         and median_residual <= config.align_max_residual
     )
-    source_indices = _nearest_indices(source_all[inliers], source_points)
+    source_indices = _nearest_indices(
+        source_all[inlier_mask],
+        source_points,
+    )
     destination_indices = _nearest_indices(
-        destination_all[inliers],
+        destination_all[inlier_mask],
         destination_points,
     )
-    unique = np.unique(
+    unique_pairs = np.unique(
         np.column_stack([source_indices, destination_indices]),
         axis=0,
     )
     return Alignment(
         affine,
         n_inliers,
-        n_matches,
         median_residual,
         bool(ok),
-        source_indices=unique[:, 0],
-        destination_indices=unique[:, 1],
+        source_indices=unique_pairs[:, 0],
+        destination_indices=unique_pairs[:, 1],
     )
 
 
@@ -296,10 +312,14 @@ def align_to_target(
             None if donor_mask is None else np.asarray(donor_mask, dtype=bool)
         ),
     )
-    target = target_stars.head(config.align_max_stars)
-    if len(donor_stars) < 3 or len(target) < 3:
-        return Alignment(None, 0, 0, np.inf, False)
-    return estimate_similarity(donor_stars.xy, target.xy, config)
+    aligned_target_stars = target_stars.head(config.align_max_stars)
+    if len(donor_stars) < 3 or len(aligned_target_stars) < 3:
+        return Alignment(None, 0, np.inf, False)
+    return estimate_similarity(
+        donor_stars.xy,
+        aligned_target_stars.xy,
+        config,
+    )
 
 
 def warp_to_target(
