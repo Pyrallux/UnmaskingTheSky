@@ -3,7 +3,6 @@ import json
 
 import numpy as np
 
-from .align import warp_to_target
 from .config import Config
 from .fits_io import read_fits, read_mask
 from .masks import dilate
@@ -84,9 +83,8 @@ def used_donors(diagnostics: dict) -> list[dict]:
 
 def fusion_overlays(
     diagnostics: dict,
-    shape: tuple[int, int],
     config: Config,
-) -> list[tuple[str, np.ndarray]]:
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     overlays = []
     donor_paths = diagnostics.get("donor_paths", [])
     donor_mask_paths = diagnostics.get("donor_mask_paths", [])
@@ -96,20 +94,9 @@ def fusion_overlays(
         if affine is None or index >= len(donor_paths):
             continue
         image, _ = read_fits(donor_paths[index])
-        warped = warp_to_target(image, np.asarray(affine), shape)
-        warped = warped * float(donor.get("scale", 1.0))
-        valid = np.ones(shape, dtype=bool)
+        valid = np.isfinite(image) & (image < config.saturation)
         if index < len(donor_mask_paths) and donor_mask_paths[index]:
             mask = read_mask(donor_mask_paths[index])
-            mask = dilate(mask, config.donor_dilate)
-            valid = (
-                warp_to_target(
-                    (~mask).astype(np.float32),
-                    np.asarray(affine),
-                    shape,
-                    nearest=True,
-                )
-                > 0.5
-            )
-        overlays.append((f"donor {index}", np.where(valid, warped, np.nan)))
+            valid &= ~dilate(mask, config.donor_dilate)
+        overlays.append((image, np.asarray(affine), valid))
     return overlays

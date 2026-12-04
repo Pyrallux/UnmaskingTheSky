@@ -7,6 +7,7 @@ import io
 import json
 import os
 import time
+from datetime import datetime
 from urllib.parse import urlencode
 
 import requests
@@ -76,6 +77,31 @@ def fetch_skyvision_rows(args, session: requests.Session) -> list[dict]:
     return rows
 
 
+def _longest_sequence(rows: list[dict], max_gap: float) -> list[dict]:
+    if not rows:
+        return rows
+    sorted_rows = sorted(rows, key=lambda row: str(row.get("obsdate", "")))
+    groups = []
+    current = [sorted_rows[0]]
+    previous = datetime.strptime(
+        str(sorted_rows[0]["obsdate"])[:19],
+        "%Y-%m-%d %H:%M:%S",
+    )
+    for row in sorted_rows[1:]:
+        timestamp = datetime.strptime(
+            str(row["obsdate"])[:19],
+            "%Y-%m-%d %H:%M:%S",
+        )
+        if (timestamp - previous).total_seconds() <= max_gap:
+            current.append(row)
+        else:
+            groups.append(current)
+            current = [row]
+        previous = timestamp
+    groups.append(current)
+    return max(groups, key=len)
+
+
 def _parse_irsa_rows(text: str, args) -> list[dict]:
     rows = []
     reader = csv.DictReader(
@@ -131,7 +157,8 @@ def fetch_irsa_rows(args, session: requests.Session) -> list[dict]:
             wait = 2**attempt
             print(f"search failed ({error}); retrying in {wait}s")
             time.sleep(wait)
-    return _parse_irsa_rows(text, args)
+    rows = _parse_irsa_rows(text, args)
+    return _longest_sequence(rows, args.max_gap)
 
 
 def build_url(row: dict, args) -> str:
@@ -220,18 +247,16 @@ def main() -> None:
     parser.add_argument("--filter", default="zr")
     parser.add_argument("--date", default="2019-05-29")
     parser.add_argument(
-        "--exposures",
-        default=None,
-        help="comma-separated filefracday values; skips the search",
-    )
-    parser.add_argument(
         "--source",
         choices=("skyvision", "irsa"),
-        default="skyvision",
-        help=(
-            "skyvision: nightly queue log (recommended); "
-            "irsa: metadata search"
-        ),
+        default="irsa",
+        help="irsa: metadata search; skyvision: nightly queue log",
+    )
+    parser.add_argument(
+        "--max-gap",
+        type=float,
+        default=600.0,
+        help="IRSA fallback: maximum seconds between consecutive frames",
     )
     parser.add_argument(
         "--program",
@@ -269,18 +294,14 @@ def main() -> None:
     session.headers.update(
         {"User-Agent": "UnmaskingTheSky/0.1 (course project)"}
     )
-    if args.exposures:
-        rows = [
-            {"filefracday": value.strip(), "obsdate": ""}
-            for value in args.exposures.split(",")
-            if value.strip()
-        ]
+    if args.source == "skyvision":
+        try:
+            rows = fetch_skyvision_rows(args, session)
+        except SystemExit as error:
+            print(f"warning: {error}; falling back to IRSA")
+            rows = fetch_irsa_rows(args, session)
     else:
-        rows = (
-            fetch_skyvision_rows(args, session)
-            if args.source == "skyvision"
-            else fetch_irsa_rows(args, session)
-        )
+        rows = fetch_irsa_rows(args, session)
     rows.sort(
         key=lambda row: str(row.get("obsdate") or row.get("filefracday", ""))
     )

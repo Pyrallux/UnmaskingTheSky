@@ -7,9 +7,16 @@ import subprocess
 import sys
 import tempfile
 
+import cv2
 import numpy as np
 
-from unmasking.fits_io import frame_stem, read_fits, read_mask, write_mask
+from unmasking.fits_io import (
+    frame_stem,
+    read_fits,
+    read_mask,
+    write_fits,
+    write_mask,
+)
 from unmasking.masks import hough_trail_mask
 
 
@@ -60,15 +67,31 @@ def run_starlinc_group(
     args,
     group_index: int,
 ) -> dict[str, np.ndarray]:
+    originals = {}
     with (
         tempfile.TemporaryDirectory(prefix="starlinc_input_") as input_dir,
         tempfile.TemporaryDirectory(prefix="starlinc_output_") as output_dir,
     ):
         for path in frames:
-            link_or_copy(
-                os.path.abspath(path),
-                os.path.join(input_dir, os.path.basename(path)),
-            )
+            if args.scale == 1.0:
+                link_or_copy(
+                    os.path.abspath(path),
+                    os.path.join(input_dir, os.path.basename(path)),
+                )
+            else:
+                image, _ = read_fits(path)
+                originals[path] = image
+                small = cv2.resize(
+                    image,
+                    None,
+                    fx=args.scale,
+                    fy=args.scale,
+                    interpolation=cv2.INTER_AREA,
+                )
+                write_fits(
+                    os.path.join(input_dir, os.path.basename(path)),
+                    small,
+                )
         classifier = args.classifier_checkpoint or os.path.join(
             args.starlinc_dir or "",
             "checkpoints",
@@ -104,7 +127,15 @@ def run_starlinc_group(
                 image, _ = read_fits(path)
                 found[path] = np.zeros(image.shape, dtype=bool)
                 continue
-            found[path] = read_mask(mask_path, threshold=args.threshold)
+            mask = read_mask(mask_path, threshold=args.threshold)
+            if args.scale != 1.0:
+                original = originals[path]
+                mask = cv2.resize(
+                    mask.astype(np.uint8),
+                    (original.shape[1], original.shape[0]),
+                    interpolation=cv2.INTER_NEAREST,
+                ).astype(bool)
+            found[path] = mask
         return found
 
 
@@ -125,6 +156,7 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--group-size", type=int, default=30)
+    parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--hough-threshold", type=float, default=6.0)
     parser.add_argument("--hough-max-gap", type=int, default=12)
     args = parser.parse_args()
@@ -138,17 +170,24 @@ def main() -> None:
     manifest = {
         "backend": args.backend,
         "threshold": args.threshold,
+        "scale": args.scale,
         "frames": [],
     }
 
     if args.backend == "starlinc":
-        for start in range(0, len(frames), args.group_size):
-            group = frames[start : start + args.group_size]
-            produced = run_starlinc_group(
-                group,
-                args,
-                start // args.group_size,
+        if len(frames) < 2:
+            raise SystemExit(
+                "STARLINC requires at least 2 frames; "
+                "download more exposures or use --backend hough"
             )
+        groups = [
+            frames[start : start + args.group_size]
+            for start in range(0, len(frames), args.group_size)
+        ]
+        if len(groups) > 1 and len(groups[-1]) == 1:
+            groups[-2].extend(groups.pop())
+        for group_index, group in enumerate(groups):
+            produced = run_starlinc_group(group, args, group_index)
             for path, mask in produced.items():
                 output = os.path.join(args.out_dir, frame_stem(path) + ".fits")
                 write_mask(output, mask)

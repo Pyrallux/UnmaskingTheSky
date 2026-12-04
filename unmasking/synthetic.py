@@ -4,6 +4,51 @@ import cv2
 import numpy as np
 
 
+def _starlinc_trail(
+    image: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    from starlinc.io import to_u8
+    from starlinc.synthetic import inject_trail as starlinc_inject
+
+    finite = image[np.isfinite(image)]
+    low, high = np.percentile(finite, (0.5, 99.5))
+    if high <= low:
+        high = low + 1.0
+    filled = np.nan_to_num(image, nan=low, posinf=high, neginf=low)
+    normalized = np.clip((filled - low) / (high - low), 0.0, 1.0)
+    clean_u8 = to_u8(normalized)
+    damaged_u8, info = starlinc_inject(clean_u8, rng)
+    trail = (
+        (damaged_u8.astype(np.float32) - clean_u8.astype(np.float32))
+        / 255.0
+        * (high - low)
+    )
+    limit = float(np.nanmax(image))
+    damaged = np.clip(image.astype(np.float32) + trail, 0.0, limit)
+    mask = np.zeros(image.shape, dtype=np.uint8)
+    cv2.line(
+        mask,
+        (int(info["x1"]), int(info["y1"])),
+        (int(info["x2"]), int(info["y2"])),
+        1,
+        thickness=3,
+        lineType=cv2.LINE_8,
+    )
+    metadata = {
+        "x1": float(info["x1"]),
+        "y1": float(info["y1"]),
+        "x2": float(info["x2"]),
+        "y2": float(info["y2"]),
+        "angle_deg": float(info["angle_deg"]),
+        "length_px": float(info["length_px"]),
+        "sigma_px": float(info["thickness_px"]) / 2.354820045,
+        "peak_flux": float(info["brightness"]) * (high - low) / 255.0,
+        "mask_thickness_px": 3,
+    }
+    return damaged.astype(np.float32), mask.astype(bool), metadata
+
+
 def inject_trail(
     image: np.ndarray,
     rng: np.random.Generator,
@@ -21,6 +66,14 @@ def inject_trail(
             "install it with pip install -e STARLINC"
         ) from error
 
+    if (
+        start is None
+        and end is None
+        and peak is None
+        and sigma is None
+        and mask_thickness == 3
+    ):
+        return _starlinc_trail(image, rng)
     height, width = image.shape
     if start is None or end is None:
         start, end, angle, length = sample_segment(height, width, rng)

@@ -2,8 +2,11 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
+
+from unmasking.pipeline import local_path
 
 
 def script(name: str) -> list[str]:
@@ -28,6 +31,11 @@ def main() -> None:
     parser.add_argument("--donors", type=int, default=30)
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--fallback",
+        choices=("none", "hough"),
+        default="none",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--download", action="store_true")
     parser.add_argument("--rebuild-synthetic", action="store_true")
@@ -51,7 +59,7 @@ def main() -> None:
                 "--cutout-arcsec",
                 "600",
                 "--source",
-                "skyvision",
+                "irsa",
             ],
             root,
         )
@@ -83,7 +91,7 @@ def main() -> None:
         )
 
     manifest = read_json(synthetic_manifest)
-    sequence = manifest["sequence"]
+    sequence = local_path(manifest["sequence"])
     sequence_masks_raw = os.path.join(synthetic, "sequence_masks_raw")
     if args.rebuild_synthetic or not glob.glob(
         os.path.join(sequence_masks_raw, "*.fits")
@@ -110,6 +118,10 @@ def main() -> None:
             root,
         )
     validation_path = os.path.join(out, "mask_validation.json")
+    for stale in ("success", "failures", "plots", "mask_overlays"):
+        stale_dir = os.path.join(out, stale)
+        if os.path.isdir(stale_dir):
+            shutil.rmtree(stale_dir)
     run(
         [
             python,
@@ -123,9 +135,11 @@ def main() -> None:
             "--target-manifest",
             synthetic_manifest,
             "--fallback",
-            "hough",
+            args.fallback,
             "--failures-dir",
             os.path.join(out, "failures"),
+            "--success-dir",
+            os.path.join(out, "success"),
             "--manifest-out",
             validation_path,
             "--truth-dir",
@@ -137,6 +151,9 @@ def main() -> None:
     )
     validation = read_json(validation_path)
     accepted = set(validation["accepted_targets"])
+    targets_dir = os.path.join(out, "targets")
+    if os.path.isdir(targets_dir):
+        shutil.rmtree(targets_dir)
     for frame in manifest["targets"]:
         stem = frame["stem"]
         if stem not in accepted:
@@ -151,7 +168,7 @@ def main() -> None:
                 "--masks-dir",
                 os.path.join(synthetic, "masks_final"),
                 "--target",
-                frame["damaged"],
+                local_path(frame["damaged"]),
                 "--target-mask",
                 os.path.join(synthetic, "masks_final", stem + ".fits"),
                 "--exclude-stem",
@@ -178,10 +195,6 @@ def main() -> None:
             os.path.join(out, "targets"),
             "--out-dir",
             out,
-            "--examples",
-            "3",
-            "--seed",
-            str(args.seed),
         ],
         root,
     )

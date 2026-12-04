@@ -8,6 +8,12 @@ import numpy as np
 from .fits_io import frame_stem, read_fits, read_mask
 
 
+def local_path(value: str) -> str:
+    if os.sep != "\\":
+        return value.replace("\\", os.sep)
+    return value
+
+
 def find_mask(masks_dir: str | None, frame_path: str) -> str | None:
     if not masks_dir:
         return None

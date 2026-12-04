@@ -19,6 +19,15 @@ from unmasking.metrics import (
     star_delta_magnitudes,
 )
 from unmasking.pipeline import select_donor_indices
+from unmasking.plots import (
+    _crop_reference,
+    _donor_crop_side,
+    _donor_mean_canvas,
+    _fusion_canvas,
+    _project_corners,
+    _rgba_layer,
+    save_fusion_panel,
+)
 from unmasking.stars import detect_stars
 from unmasking.synthetic import inject_trail
 
@@ -287,3 +296,141 @@ def test_truth_overlap_reports_recall_and_precision():
     assert overlap["pixels"] == 9
     assert overlap["recall"] == pytest.approx(6 / 9)
     assert overlap["precision"] == pytest.approx(6 / 9)
+
+
+def test_fusion_panel_projects_corners_and_writes_png(tmp_path):
+    affine = np.array([[1.0, 0.0, 3.0], [0.0, 1.0, -2.0]])
+    matrix = np.vstack([affine, [0.0, 0.0, 1.0]])
+    projected = _project_corners((10, 20), matrix)
+    assert np.allclose(
+        projected,
+        [[3.0, -2.0], [23.0, -2.0], [23.0, 8.0], [3.0, 8.0]],
+    )
+    reference = np.arange(400, dtype=np.float32).reshape(20, 20)
+    valid = np.ones(reference.shape, dtype=bool)
+    valid[:3] = False
+    path = tmp_path / "fusion.png"
+    save_fusion_panel(
+        reference,
+        [(reference * 0.8, affine, valid)],
+        str(path),
+    )
+    assert path.stat().st_size > 0
+
+
+def test_donor_crop_side_limits_overlap():
+    reference_fraction = 0.62
+    overlap = 0.33
+    for size in (13, 20, 64, 594, 890):
+        reference_size = max(round(size * reference_fraction), 1)
+        left = (size - reference_size) // 2
+        crop = _donor_crop_side(size, reference_fraction, overlap)
+        assert ((crop - left) / reference_size) ** 2 <= overlap + 1e-12
+    size = 594
+    reference_size = max(round(size * reference_fraction), 1)
+    left = (size - reference_size) // 2
+    crop = _donor_crop_side(size, reference_fraction, overlap)
+    ratio = ((crop - left) / reference_size) ** 2
+    assert ratio == pytest.approx(overlap, abs=0.005)
+
+
+def test_donor_mean_canvas_averages_valid_layers():
+    size = 16
+    pattern = np.tile(np.linspace(0.0, 1.0, size), (size, 1))
+    first = pattern.astype(np.float32)
+    second = (pattern * 3.0 + 5.0).astype(np.float32)
+    valid = np.ones((size, size), dtype=bool)
+    mean = _donor_mean_canvas(
+        [
+            (first, valid, np.eye(3)),
+            (second, valid, np.eye(3)),
+        ],
+        np.eye(3),
+        size,
+        size,
+    )
+    expected = _rgba_layer(first, valid)[..., :3]
+    assert np.allclose(mean, expected, atol=1e-5)
+
+
+def test_reference_crop_is_centered_and_sized():
+    reference = np.zeros((100, 200), dtype=np.float32)
+    cropped, matrix = _crop_reference(reference, 0.5)
+    assert cropped.shape == (50, 100)
+    assert matrix[0, 2] == 50
+    assert matrix[1, 2] == 25
+
+
+def test_fusion_canvas_blends_donors_at_half_alpha():
+    rng = np.random.default_rng(12)
+    size = 64
+    margin = 16
+    height = width = size + 2 * margin
+    gradient = np.linspace(1000.0, 50000.0, width)[None, :] * np.ones(
+        (height, 1)
+    )
+    base = gradient + render_star_field(
+        (height, width),
+        40,
+        rng,
+        sky=0.0,
+    )
+    reference = base[margin : margin + size, margin : margin + size]
+    dx, dy = 12, 8
+    donor = base[
+        margin + dy : margin + dy + size,
+        margin + dx : margin + dx + size,
+    ]
+    shift = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+    canvas, warped_reference, translation, width, height, layers = (
+        _fusion_canvas(
+            reference.astype(np.float32),
+            [
+                (
+                    donor.astype(np.float32),
+                    shift,
+                    np.ones(donor.shape, dtype=bool),
+                )
+            ],
+        )
+    )
+    assert width > size
+    reference_alpha = warped_reference[..., 3] > 0.5
+    donor_alpha = np.zeros(canvas.shape[:2], dtype=np.float32)
+    for _, valid, matrix in layers:
+        donor_alpha = np.maximum(
+            donor_alpha,
+            cv2.warpPerspective(
+                valid.astype(np.float32),
+                translation @ matrix,
+                (width, height),
+                flags=cv2.INTER_NEAREST,
+            ),
+        )
+    donor_region = donor_alpha > 0.5
+    reference_only = reference_alpha & ~donor_region
+    donor_only = donor_region & ~reference_alpha
+    assert np.allclose(canvas[reference_only], 0.0, atol=1e-6)
+    donor_peak = float(canvas[..., :3][donor_only].max())
+    assert 0.2 < donor_peak <= 0.55
+    donor_layer = _rgba_layer(
+        donor.astype(np.float32),
+        np.ones(donor.shape, dtype=bool),
+    )
+    warped_donor = cv2.warpPerspective(
+        donor_layer,
+        translation @ layers[0][2],
+        (width, height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+    assert np.allclose(
+        canvas[donor_region],
+        warped_donor[..., :3][donor_region] * 0.5,
+        atol=1e-5,
+    )
+    assert np.allclose(
+        warped_reference[..., 3][reference_alpha],
+        1.0,
+    )

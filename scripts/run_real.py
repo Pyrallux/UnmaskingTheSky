@@ -2,6 +2,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -15,16 +16,9 @@ FIELDS = {
         "dec": -8.990257,
         "target": "ztf_20210206553611.fits",
         "donors": 4,
-    },
-    "834": {
-        "ccd": 13,
-        "qid": 2,
-        "filter": "zr",
-        "date": "2020-07-10",
-        "ra": 32.0616,
-        "dec": 72.4073,
-        "target": "ztf_20200710426285.fits",
-        "donors": 0,
+        "scale": 0.25,
+        "mask_threshold": 0.5,
+        "line_complete": False,
     },
     "590": {
         "ccd": 5,
@@ -35,28 +29,9 @@ FIELDS = {
         "dec": 18.443268,
         "target": "ztf_20200620441331.fits",
         "donors": 30,
-    },
-    "420": {
-        "ccd": 14,
-        "qid": 1,
-        "filter": "zg",
-        "date": "",
-        "ra": 172.45,
-        "dec": 0.68,
-        "target": "ztf_20191214545683.fits",
-        "donors": 30,
-        "exposures": (
-            "20190628198808,20191030524606,20191117517789,"
-            "20191127514687,20191211542731,20191214545683,"
-            "20191220545845,20200102523518,20200105488009,"
-            "20200116439294,20200125396053,20200128380891,"
-            "20200131466134,20200206440208,20200213377755,"
-            "20200226312836,20200229334016,20200401354479,"
-            "20200402246678,20200416181146,20200424211111,"
-            "20200424247361,20200427253958,20200505188171,"
-            "20200508168993,20200511168600,20200517170139,"
-            "20200524232164,20200527170799,20200605169306"
-        ),
+        "scale": 0.25,
+        "mask_threshold": 0.5,
+        "line_complete": False,
     },
 }
 
@@ -103,10 +78,7 @@ def _download_command(
         "--source",
         "irsa",
     ]
-    if settings.get("exposures"):
-        command.extend(["--exposures", settings["exposures"]])
-    else:
-        command.extend(["--date", settings["date"]])
+    command.extend(["--date", settings["date"]])
     return command
 
 
@@ -121,13 +93,22 @@ def _prepare_masks(
     skip_masks: bool,
 ) -> tuple[str, str]:
     frames = os.path.join(data, "frames")
-    masks_raw = os.path.join(data, "masks_raw")
+    scale = float(settings["scale"])
+    masks_raw = os.path.join(data, f"masks_raw_s{scale}")
     masks_final = os.path.join(data, "masks_final")
     existing = os.path.join(data, "masks")
-    if not glob.glob(os.path.join(masks_raw, "*.fits")) and glob.glob(
-        os.path.join(existing, "*.fits")
+    frame_count = len(glob.glob(os.path.join(frames, "*.fits")))
+    if (
+        scale == 1.0
+        and not glob.glob(os.path.join(masks_raw, "*.fits"))
+        and glob.glob(os.path.join(existing, "*.fits"))
     ):
         masks_raw = existing
+    mask_count = len(glob.glob(os.path.join(masks_raw, "*.fits")))
+    if mask_count != frame_count:
+        if os.path.abspath(masks_raw) != os.path.abspath(existing):
+            shutil.rmtree(masks_raw, ignore_errors=True)
+        skip_masks = False
     if not skip_masks and not glob.glob(os.path.join(masks_raw, "*.fits")):
         run(
             [
@@ -143,27 +124,41 @@ def _prepare_masks(
                 "STARLINC",
                 "--group-size",
                 "30",
+                "--scale",
+                str(scale),
                 "--device",
                 device,
             ],
             root,
         )
-    if not glob.glob(os.path.join(masks_raw, "*.fits")):
-        run(
-            [
-                python,
-                *script("make_masks"),
-                "--frames-dir",
-                frames,
-                "--out-dir",
-                masks_raw,
-                "--backend",
-                "hough",
-                "--hough-threshold",
-                "4",
-            ],
-            root,
+    if len(glob.glob(os.path.join(masks_raw, "*.fits"))) != frame_count:
+        raise SystemExit(
+            f"field {field}: expected {frame_count} masks, "
+            f"found {len(glob.glob(os.path.join(masks_raw, '*.fits')))}"
         )
+    target_command = [
+        python,
+        *script("make_target_mask"),
+        "--frames-dir",
+        frames,
+        "--target",
+        os.path.join(frames, settings["target"]),
+        "--out-dir",
+        masks_raw,
+        "--scale",
+        str(scale),
+        "--threshold",
+        str(settings["mask_threshold"]),
+        "--neighbors",
+        "4",
+        "--starlinc-dir",
+        "STARLINC",
+        "--device",
+        device,
+    ]
+    if settings["line_complete"]:
+        target_command.append("--line-complete")
+    run(target_command, root)
     validation_path = os.path.join(field_out, "mask_validation.json")
     run(
         [
@@ -206,8 +201,12 @@ def _run_field(
     os.makedirs(field_out, exist_ok=True)
     if download:
         run(_download_command(python, data, field, settings), root)
-    if not glob.glob(os.path.join(frames, "*.fits")):
-        print(f"field {field}: no frames, skipping")
+    frame_paths = glob.glob(os.path.join(frames, "*.fits"))
+    if len(frame_paths) < 2:
+        print(
+            f"field {field}: fewer than 2 frames, skipping "
+            f"(found {len(frame_paths)})"
+        )
         return None
     run([python, "normalize_shapes.py", "--frames-dir", frames], root)
     masks_final, validation_path = _prepare_masks(

@@ -167,6 +167,50 @@ def _line_metrics(mask: np.ndarray) -> dict:
     }
 
 
+def complete_trail_line(mask: np.ndarray, thickness: int = 7) -> np.ndarray:
+    mask = np.asarray(mask, dtype=bool)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8),
+        8,
+    )
+    if count <= 1:
+        return mask
+    label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    rows, cols = np.nonzero(labels == label)
+    if len(cols) < 10:
+        return mask
+    vector_x, vector_y, origin_x, origin_y = cv2.fitLine(
+        np.column_stack([cols, rows]).astype(np.float32),
+        cv2.DIST_L2,
+        0,
+        0.01,
+        0.01,
+    ).ravel()
+    norm = max(float(np.hypot(vector_x, vector_y)), 1e-9)
+    vector_x = float(vector_x / norm)
+    vector_y = float(vector_y / norm)
+    along = (cols - origin_x) * vector_x + (rows - origin_y) * vector_y
+    start, end = np.percentile(along, [0.5, 99.5])
+    first = (
+        int(round(origin_x + start * vector_x)),
+        int(round(origin_y + start * vector_y)),
+    )
+    last = (
+        int(round(origin_x + end * vector_x)),
+        int(round(origin_y + end * vector_y)),
+    )
+    output = np.zeros(mask.shape, dtype=np.uint8)
+    cv2.line(
+        output,
+        first,
+        last,
+        1,
+        thickness=thickness,
+        lineType=cv2.LINE_8,
+    )
+    return output.astype(bool)
+
+
 def truth_overlap(predicted: np.ndarray, truth: np.ndarray) -> dict:
     predicted = np.asarray(predicted, dtype=bool)
     truth = np.asarray(truth, dtype=bool)

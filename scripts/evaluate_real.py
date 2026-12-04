@@ -1,6 +1,7 @@
 import argparse
 import glob
 import os
+import shutil
 
 import numpy as np
 
@@ -19,19 +20,18 @@ from unmasking.report import (
 from unmasking.stars import detect_stars
 
 
-def _draw_panels(
+def _draw_plots(
     field: str,
     target: str,
     original: np.ndarray,
     mask: np.ndarray,
     repaired: np.ndarray,
-    confidence: np.ndarray,
     hole: np.ndarray,
     diagnostics: dict,
-    panel_dir: str,
+    plot_dir: str,
     config: Config,
 ) -> None:
-    os.makedirs(panel_dir, exist_ok=True)
+    os.makedirs(plot_dir, exist_ok=True)
     target_stars = detect_stars(original, config, exclude=hole)
     donors = used_donors(diagnostics)
     if donors:
@@ -63,7 +63,7 @@ def _draw_panels(
             donor_image,
             target_stars,
             donor_stars,
-            os.path.join(panel_dir, "01_features.png"),
+            os.path.join(plot_dir, "01_features.png"),
         )
         plots.save_match_panel(
             original,
@@ -71,25 +71,22 @@ def _draw_panels(
             target_stars,
             donor_stars,
             alignment,
-            os.path.join(panel_dir, "02_matches.png"),
+            os.path.join(plot_dir, "02_matches.png"),
         )
-    overlays = fusion_overlays(diagnostics, original.shape, config)
+    overlays = fusion_overlays(diagnostics, config)
     plots.save_fusion_panel(
         repaired,
-        confidence,
         overlays,
-        os.path.join(panel_dir, "03_fusion.png"),
+        os.path.join(plot_dir, "03_fusion.png"),
     )
     plots.save_comparison(
         original,
         repaired,
-        None,
-        None,
-        None,
-        os.path.join(panel_dir, "04_comparison.png"),
-        show_metrics=False,
+        os.path.join(plot_dir, "04_comparison.png"),
+        starlinc_mask=mask,
+        synthetic=False,
     )
-    print(f"wrote panels for field {field} target {target}")
+    print(f"wrote plots for field {field} target {target}")
 
 
 def _process_entry(
@@ -135,16 +132,18 @@ def _process_entry(
         ),
     }
     write_json(os.path.join(recon_dir, "metrics.json"), metrics)
-    _draw_panels(
+    legacy_dir = os.path.join(out_dir, f"field_{field}", "panels")
+    if os.path.isdir(legacy_dir):
+        shutil.rmtree(legacy_dir)
+    _draw_plots(
         field,
         target,
         original,
         mask,
         repaired,
-        confidence,
         hole,
         diagnostics,
-        os.path.join(out_dir, f"field_{field}", "panels"),
+        os.path.join(out_dir, f"field_{field}", "plots"),
         config,
     )
     return metrics

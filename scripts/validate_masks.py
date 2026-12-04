@@ -155,6 +155,22 @@ def _process_frame(
         "raw_source": raw_source,
         "check": _check_record(choice.check),
     }
+    if is_target:
+        target_dir = os.path.join(args.out_dir, "target_masks")
+        os.makedirs(target_dir, exist_ok=True)
+        raw_target = os.path.join(target_dir, stem + "_starlinc.fits")
+        final_target = os.path.join(target_dir, stem + "_final.fits")
+        write_mask(raw_target, raw_mask)
+        write_mask(final_target, choice.mask)
+        record["starlinc_mask"] = raw_target
+        record["final_mask"] = final_target
+        if accepted and args.success_dir and choice.source != "hough_fallback":
+            save_mask_overlay(
+                image,
+                raw_mask,
+                os.path.join(args.success_dir, stem + "_starlinc.png"),
+                "STARLINC mask accepted",
+            )
     fallback_event = None
     if is_target and choice.source == "hough_fallback":
         fallback_event = _fallback_event(
@@ -199,6 +215,7 @@ def main() -> None:
     parser.add_argument("--hough-threshold", type=float, default=6.0)
     parser.add_argument("--hough-max-gap", type=int, default=12)
     parser.add_argument("--failures-dir", default=None)
+    parser.add_argument("--success-dir", default=None)
     parser.add_argument("--manifest-out", default=None)
     parser.add_argument("--truth-dir", default=None)
     parser.add_argument("--min-truth-recall", type=float, default=0.0)

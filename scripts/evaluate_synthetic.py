@@ -1,6 +1,5 @@
 import argparse
 import os
-import random
 
 import numpy as np
 
@@ -13,6 +12,7 @@ from unmasking.metrics import (
     intensity_stats,
     star_delta_magnitudes,
 )
+from unmasking.pipeline import local_path
 from unmasking.report import (
     fusion_overlays,
     read_json,
@@ -25,21 +25,20 @@ from unmasking.report import (
 from unmasking.stars import detect_stars
 
 
-def _draw_panels(
+def _draw_plots(
     frame: dict,
     diagnostics: dict,
     recon_dir: str,
-    panel_dir: str,
+    plot_dir: str,
     config: Config,
 ) -> None:
     stem = frame["stem"]
-    clean, _ = read_fits(frame["clean"])
-    damaged, _ = read_fits(frame["damaged"])
+    clean, _ = read_fits(local_path(frame["clean"]))
+    damaged, _ = read_fits(local_path(frame["damaged"]))
     repaired, _ = read_fits(os.path.join(recon_dir, "repaired.fits"))
-    confidence, _ = read_fits(os.path.join(recon_dir, "confidence.fits"))
     hole_data, _ = read_fits(os.path.join(recon_dir, "hole.fits"))
     hole = hole_data > 0.5
-    os.makedirs(panel_dir, exist_ok=True)
+    os.makedirs(plot_dir, exist_ok=True)
 
     target_stars = detect_stars(damaged, config, exclude=hole)
     donors = used_donors(diagnostics)
@@ -72,7 +71,7 @@ def _draw_panels(
             donor_image,
             target_stars,
             donor_stars,
-            os.path.join(panel_dir, "01_features.png"),
+            os.path.join(plot_dir, "01_features.png"),
         )
         plots.save_match_panel(
             damaged,
@@ -80,26 +79,25 @@ def _draw_panels(
             target_stars,
             donor_stars,
             alignment,
-            os.path.join(panel_dir, "02_matches.png"),
+            os.path.join(plot_dir, "02_matches.png"),
         )
-    overlays = fusion_overlays(diagnostics, damaged.shape, config)
+    overlays = fusion_overlays(diagnostics, config)
     plots.save_fusion_panel(
         repaired,
-        confidence,
         overlays,
-        os.path.join(panel_dir, "03_fusion.png"),
+        os.path.join(plot_dir, "03_fusion.png"),
     )
-    stats = intensity_stats(clean, damaged, repaired, hole)
+    target_mask_path = diagnostics.get("target_mask")
+    starlinc_mask = read_mask(target_mask_path) if target_mask_path else hole
     plots.save_comparison(
-        damaged,
-        repaired,
         clean,
-        hole,
-        stats,
-        os.path.join(panel_dir, "04_comparison.png"),
-        show_metrics=True,
+        repaired,
+        os.path.join(plot_dir, "04_comparison.png"),
+        starlinc_mask=starlinc_mask,
+        hole=hole,
+        synthetic=True,
     )
-    print(f"wrote panels for {stem}")
+    print(f"wrote plots for {stem}")
 
 
 def main() -> None:
@@ -107,8 +105,6 @@ def main() -> None:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--reconstructions-dir", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--examples", type=int, default=3)
-    parser.add_argument("--seed", type=int, default=11)
     args = parser.parse_args()
 
     manifest = read_json(args.manifest)
@@ -148,8 +144,8 @@ def main() -> None:
         if not os.path.exists(diagnostics_path):
             continue
         diagnostics = read_json(diagnostics_path)
-        clean, _ = read_fits(frame["clean"])
-        damaged, _ = read_fits(frame["damaged"])
+        clean, _ = read_fits(local_path(frame["clean"]))
+        damaged, _ = read_fits(local_path(frame["damaged"]))
         repaired, _ = read_fits(os.path.join(recon_dir, "repaired.fits"))
         confidence, _ = read_fits(os.path.join(recon_dir, "confidence.fits"))
         sigma, _ = read_fits(os.path.join(recon_dir, "sigma.fits"))
@@ -220,16 +216,12 @@ def main() -> None:
         os.path.join(args.out_dir, "summary_chart.png"),
     )
 
-    selected = random.Random(args.seed).sample(
-        examples,
-        min(args.examples, len(examples)),
-    )
-    for frame, diagnostics, recon_dir in selected:
-        _draw_panels(
+    for frame, diagnostics, recon_dir in examples:
+        _draw_plots(
             frame,
             diagnostics,
             recon_dir,
-            os.path.join(args.out_dir, "targets", frame["stem"]),
+            os.path.join(args.out_dir, "plots", frame["stem"]),
             config,
         )
     print(f"wrote {args.out_dir}")

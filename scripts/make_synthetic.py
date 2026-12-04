@@ -3,6 +3,7 @@ import glob
 import json
 import os
 import shutil
+from pathlib import Path
 
 import numpy as np
 
@@ -37,7 +38,9 @@ def main() -> None:
     truth_dir = os.path.join(args.out_dir, "truth_masks")
     sequence_dir = os.path.join(args.out_dir, "sequence")
     for path in (clean_dir, damaged_dir, truth_dir, sequence_dir):
-        os.makedirs(path, exist_ok=True)
+        if os.path.exists(path):
+            shutil.rmtree(path)
+        os.makedirs(path)
 
     recorded = []
     target_by_stem = {}
@@ -81,7 +84,7 @@ def main() -> None:
 
     manifest = {
         "frames_dir": os.path.abspath(args.frames_dir),
-        "sequence": sequence_dir,
+        "sequence": Path(sequence_dir).as_posix(),
         "seed": args.seed,
         "targets": recorded,
     }
