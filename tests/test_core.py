@@ -326,6 +326,14 @@ def test_intensity_stats_reports_mean_std_and_score():
     assert stats["ssim"] == pytest.approx(1.0)
 
 
+def test_intensity_stats_msd_is_positive_when_reconstruction_is_darker():
+    reference = np.arange(400, dtype=np.float32).reshape(20, 20)
+    reconstructed = reference - 2.0
+    mask = np.ones(reference.shape, dtype=bool)
+    stats = intensity_stats(reference, reference, reconstructed, mask)
+    assert stats["difference_mean"] == pytest.approx(2.0)
+
+
 def test_missing_mask_stems_ignores_extra_masks(tmp_path):
     frames_dir = tmp_path / "frames"
     masks_dir = tmp_path / "masks"

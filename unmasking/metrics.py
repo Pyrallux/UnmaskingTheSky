@@ -108,9 +108,10 @@ def intensity_stats(
     reference_values = reference[valid]
     damaged_values = damaged[valid]
     reconstructed_values = reconstructed[valid]
-    difference = reconstructed_values - reference_values
+    # Paper's MSD convention: positive means the reconstruction is darker.
+    difference = reference_values - reconstructed_values
     trail_flux = float(np.sum(damaged_values - reference_values))
-    residual_flux = float(np.sum(difference))
+    residual_flux = float(np.sum(reconstructed_values - reference_values))
     recovered = (
         float(1.0 - residual_flux / trail_flux)
         if abs(trail_flux) > 1e-9
